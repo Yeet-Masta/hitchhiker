@@ -330,6 +330,49 @@ pub(crate) fn search_playlists(response: &Value) -> Vec<crate::PlaylistSummary> 
         .collect()
 }
 
+/// The selected account in an `/account/accounts_list` answer.
+pub fn account(answer: &Value) -> Option<crate::Account> {
+    let mut items = Vec::new();
+    find_all(answer, "accountItem", &mut items);
+    let item = items
+        .iter()
+        .find(|item| item.get("isSelected").and_then(Value::as_bool) == Some(true))
+        .or_else(|| items.first())?;
+    Some(crate::Account {
+        name: text(item.get("accountName")?)?,
+        handle: item.get("channelHandle").and_then(text),
+        photo: item
+            .get("accountPhoto")
+            .and_then(|photo| photo.get("thumbnails"))
+            .and_then(Value::as_array)
+            .and_then(|thumbs| thumbs.last())
+            .and_then(|thumb| thumb.get("url"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
+/// The account's rating and subscription in a signed-in `/next` answer.
+pub fn video_state(answer: &Value) -> crate::VideoState {
+    let in_entity = |entity: &str, key: &str| find(answer, entity).and_then(|e| e.get(key)).cloned();
+    let rating = in_entity("likeStatusEntity", "likeStatus")
+        .or_else(|| find(answer, "likeStatus").cloned());
+    let subscribed = in_entity("subscriptionStateEntity", "subscribed")
+        .or_else(|| find(answer, "subscribed").cloned());
+    crate::VideoState {
+        rating: match rating.as_ref().and_then(Value::as_str) {
+            Some("LIKE") => crate::Rating::Like,
+            Some("DISLIKE") => crate::Rating::Dislike,
+            _ => crate::Rating::None,
+        },
+        channel: find(answer, "subscribeButtonRenderer")
+            .and_then(|button| button.get("channelId"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        subscribed: subscribed.and_then(|s| s.as_bool()).unwrap_or(false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,5 +500,36 @@ mod tests {
         assert_eq!(likes(&hidden), None);
         assert_eq!(likes(&json!({})), None);
         assert_eq!(published(&json!([1, 2, 3])), None);
+    }
+
+    #[test]
+    fn reads_the_selected_account() {
+        let answer = json!({"contents": [{"accountSectionListRenderer": {"contents": [{
+            "accountItemSectionRenderer": {"contents": [
+                {"accountItem": {"accountName": {"simpleText": "other"}, "isSelected": false}},
+                {"accountItem": {
+                    "accountName": {"simpleText": "me"},
+                    "channelHandle": {"simpleText": "@me"},
+                    "accountPhoto": {"thumbnails": [{"url": "small"}, {"url": "big"}]},
+                    "isSelected": true
+                }}
+            ]}
+        }]}}]});
+        let account = account(&answer).unwrap();
+        assert_eq!(account.name, "me");
+        assert_eq!(account.handle.as_deref(), Some("@me"));
+        assert_eq!(account.photo.as_deref(), Some("big"));
+    }
+
+    #[test]
+    fn reads_rating_and_subscription() {
+        let answer = json!({"frameworkUpdates": {"entityBatchUpdate": {"mutations": [
+            {"payload": {"subscriptionStateEntity": {"subscribed": true}}},
+            {"payload": {"likeStatusEntity": {"likeStatus": "DISLIKE"}}}
+        ]}}});
+        let state = video_state(&answer);
+        assert_eq!(state.rating, crate::Rating::Dislike);
+        assert!(state.subscribed);
+        assert_eq!(video_state(&json!({})), crate::VideoState::default());
     }
 }

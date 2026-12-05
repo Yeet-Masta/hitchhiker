@@ -423,3 +423,31 @@ pub struct ChatBatch {
     /// How long the server asks to wait before polling again.
     pub poll_after: Duration,
 }
+
+/// Who is signed in, as YouTube's account switcher shows them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub name: String,
+    /// e.g. `"@someone"`, when the account has a channel.
+    pub handle: Option<String>,
+    /// The largest picture offered.
+    pub photo: Option<String>,
+}
+
+/// The signed-in account's rating of a video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Rating {
+    Like,
+    Dislike,
+    #[default]
+    None,
+}
+
+/// What the signed-in account has done about one video and its channel.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VideoState {
+    pub rating: Rating,
+    /// The video's channel, and whether the account subscribes to it.
+    pub channel: Option<String>,
+    pub subscribed: bool,
+}

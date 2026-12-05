@@ -208,6 +208,11 @@ pub enum Message {
     VotesLoaded(String, Result<Option<hh_api::community::Votes>, ApiError>),
     SegmentsLoaded(String, Result<Vec<hh_api::community::Segment>, ApiError>),
     DeArrowLoaded(String, Result<Option<String>, ApiError>),
+    AccountLoaded(Result<hh_api::Account, ApiError>),
+    AccountPhotoLoaded(Result<Vec<u8>, ApiError>),
+    VideoStateLoaded(String, Result<hh_api::VideoState, ApiError>),
+    RatePressed(hh_api::Rating),
+    RatingChanged(String, hh_api::Rating, Result<(), ApiError>),
     ToggleFullscreen,
     ExitFullscreen,
     ToggleCaptions,
@@ -333,6 +338,10 @@ pub struct WatchState {
     pub skip_notice: Option<(String, Instant)>,
     /// DeArrow's replacement for the title.
     pub dearrow_title: Option<String>,
+    /// The account's like or dislike of the video, once known.
+    pub rating: hh_api::Rating,
+    /// Whether the account's rating was asked for already.
+    pub rating_asked: bool,
 }
 
 pub struct App {
@@ -403,6 +412,9 @@ pub struct App {
     pub subscribed: HashSet<String>,
     /// A line under the Subscribe button: a prompt to sign in, or an error.
     pub account_notice: Option<String>,
+    /// Who is signed in, and their picture, once YouTube said.
+    pub account: Option<hh_api::Account>,
+    pub account_photo: Option<image::Handle>,
     pub watch: Remote<WatchPage>,
     pub watch_state: WatchState,
 
@@ -493,6 +505,8 @@ impl App {
             sign_in_wait: None,
             subscribed: HashSet::new(),
             account_notice: None,
+            account: None,
+            account_photo: None,
             watch: Remote::Idle,
             watch_state: WatchState::default(),
             images: HashMap::new(),
@@ -582,7 +596,7 @@ impl App {
                     // again, or out, replaces it.
                     Err(e) => log::warn!("could not restore the saved sign-in: {e}"),
                 }
-                self.load_route()
+                Task::batch([self.load_account(), self.load_route()])
             }
             Message::AccountPressed => {
                 if !self.signed_in {
@@ -590,6 +604,9 @@ impl App {
                 }
                 self.signed_in = false;
                 self.subscribed.clear();
+                self.account = None;
+                self.account_photo = None;
+                self.watch_state.rating = hh_api::Rating::None;
                 settings::delete_credentials();
                 self.home = Remote::Idle;
                 self.recommended = Remote::Idle;
@@ -641,7 +658,7 @@ impl App {
                         // The home feed is a different one now.
                         self.home = Remote::Idle;
                         self.recommended = Remote::Idle;
-                        self.navigate(Route::Home)
+                        Task::batch([self.load_account(), self.navigate(Route::Home)])
                     }
                     Err(e) => {
                         self.sign_in = SignIn::Failed(e.to_string());
@@ -683,6 +700,87 @@ impl App {
                         self.subscribed.remove(&channel);
                     } else {
                         self.subscribed.insert(channel);
+                    }
+                    self.account_notice = Some(format!("That did not work: {e}"));
+                }
+                Task::none()
+            }
+            Message::AccountLoaded(result) => {
+                let account = match result {
+                    Ok(account) => account,
+                    Err(e) => {
+                        log::info!("could not read the account's name: {e}");
+                        return Task::none();
+                    }
+                };
+                let photo = account.photo.clone();
+                self.account = Some(account);
+                match (photo, &self.client) {
+                    (Some(url), Remote::Ready(client)) => {
+                        let client = client.clone();
+                        Task::perform(
+                            async move { client.fetch_image(&url).await },
+                            Message::AccountPhotoLoaded,
+                        )
+                    }
+                    _ => Task::none(),
+                }
+            }
+            Message::AccountPhotoLoaded(result) => {
+                match result {
+                    Ok(bytes) if self.signed_in => {
+                        self.account_photo = Some(image::Handle::from_bytes(bytes));
+                    }
+                    Ok(_) => {}
+                    Err(e) => log::info!("could not fetch the account's picture: {e}"),
+                }
+                Task::none()
+            }
+            Message::VideoStateLoaded(id, result) => {
+                if self.watching(&id) {
+                    match result {
+                        Ok(state) => {
+                            self.watch_state.rating = state.rating;
+                            if let Some(channel) = state.channel {
+                                if state.subscribed {
+                                    self.subscribed.insert(channel);
+                                } else {
+                                    self.subscribed.remove(&channel);
+                                }
+                            }
+                        }
+                        Err(e) => log::info!("could not read the account's rating: {e}"),
+                    }
+                }
+                Task::none()
+            }
+            Message::RatePressed(rating) => {
+                let (Remote::Ready(client), Route::Watch(id)) = (&self.client, &self.route) else {
+                    return Task::none();
+                };
+                if !self.signed_in {
+                    self.account_notice =
+                        Some("Sign in (top right) to rate this video.".to_owned());
+                    return Task::none();
+                }
+                self.account_notice = None;
+                let previous = self.watch_state.rating;
+                // Pressing the lit one takes the rating back.
+                let rating = if rating == previous { hh_api::Rating::None } else { rating };
+                self.watch_state.rating = rating;
+                let (client, id) = (client.clone(), id.clone());
+                Task::perform(
+                    async move {
+                        let result = client.set_rating(&id, rating).await;
+                        (id, result)
+                    },
+                    move |(id, result)| Message::RatingChanged(id, previous, result),
+                )
+            }
+            Message::RatingChanged(id, previous, result) => {
+                if let Err(e) = result {
+                    if self.watching(&id) {
+                        self.watch_state.rating = previous;
                     }
                     self.account_notice = Some(format!("That did not work: {e}"));
                 }
@@ -1847,8 +1945,6 @@ impl App {
         }
     }
 
-    /// Opens `route` as a new page: the current one goes onto the back
-    /// history and the forward history is dropped.
     /// After a video ends: the queue's next video, fetching more of the
     /// playlist first if it is needed, or with autoplay on the first related
     /// video. Nothing when neither applies.
@@ -1883,6 +1979,8 @@ impl App {
         }
     }
 
+    /// Opens `route` as a new page: the current one goes onto the back
+    /// history and the forward history is dropped.
     fn navigate(&mut self, route: Route) -> Task<Message> {
         // A video of the queue moves it along; any other video ends it.
         if let Route::Watch(id) = &route {
@@ -2424,6 +2522,17 @@ impl App {
         }
     }
 
+    /// Fetches who is signed in, for the masthead.
+    fn load_account(&self) -> Task<Message> {
+        match &self.client {
+            Remote::Ready(client) if self.signed_in => {
+                let client = client.clone();
+                Task::perform(async move { client.account().await }, Message::AccountLoaded)
+            }
+            _ => Task::none(),
+        }
+    }
+
     /// Whether the watch page of `id` is the one open.
     fn watching(&self, id: &str) -> bool {
         matches!(&self.route, Route::Watch(current) if current == id)
@@ -2461,6 +2570,19 @@ impl App {
                 },
                 |(id, result)| Message::SegmentsLoaded(id, result),
             ));
+        }
+        if self.signed_in && !self.watch_state.rating_asked {
+            self.watch_state.rating_asked = true;
+            if let Remote::Ready(client) = &self.client {
+                let (client, id) = (client.clone(), id.clone());
+                tasks.push(Task::perform(
+                    async move {
+                        let result = client.video_state(&id).await;
+                        (id, result)
+                    },
+                    |(id, result)| Message::VideoStateLoaded(id, result),
+                ));
+            }
         }
         if self.settings.dearrow && self.watch_state.dearrow_title.is_none() {
             let id = id.clone();

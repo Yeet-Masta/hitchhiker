@@ -32,6 +32,10 @@ pub struct Header<'a, Message> {
     pub on_subscribe: Message,
     /// Shown under the channel row after Subscribe was pressed.
     pub subscribe_notice: Option<&'a str>,
+    /// The account's rating: `Some(true)` liked, `Some(false)` disliked.
+    pub liked: Option<bool>,
+    pub on_like: Message,
+    pub on_dislike: Message,
 }
 
 /// Title, channel row with Subscribe, view count, and the action tabs.
@@ -115,6 +119,7 @@ pub fn header<'a, Message: Clone + 'a>(h: Header<'a, Message>) -> Element<'a, Me
         if let Some(line) = line {
             stats = stats.push(text(line).size(11).color(theme::text_muted()));
         }
+        stats = stats.push(rating_buttons(h.liked, h.on_like, h.on_dislike));
         user_row = user_row.push(stats);
     }
 
@@ -204,6 +209,36 @@ pub fn tab_strip<'a, Message: Clone + 'a>(
 }
 
 /// The red Subscribe button with its attached subscriber count.
+/// Like and dislike, lit in the accent colour for the account's rating.
+fn rating_buttons<'a, Message: Clone + 'a>(
+    liked: Option<bool>,
+    on_like: Message,
+    on_dislike: Message,
+) -> Element<'a, Message> {
+    let one = |icon: Icon, lit: bool, label: &'static str, on_press: Message| {
+        let color = if lit { theme::accent() } else { theme::text_muted() };
+        button(
+            row![icons::icon(icon, 14.0, color), text(label).size(11).color(color)]
+                .spacing(5)
+                .align_y(Center),
+        )
+        .padding(Padding::from([3, 6]))
+        .style(move |_: &Theme, status| button::Style {
+            background: matches!(status, button::Status::Hovered | button::Status::Pressed)
+                .then(|| theme::input_border().into()),
+            border: border::rounded(theme::radius()),
+            ..button::Style::default()
+        })
+        .on_press(on_press)
+    };
+    row![
+        one(Icon::ThumbUp, liked == Some(true), if liked == Some(true) { "Liked" } else { "Like" }, on_like),
+        one(Icon::ThumbDown, liked == Some(false), "", on_dislike),
+    ]
+    .spacing(2)
+    .into()
+}
+
 pub fn subscribe_button<'a, Message: Clone + 'a>(
     subscribers: Option<&'a str>,
     subscribed: bool,
@@ -360,7 +395,6 @@ pub fn description<'a, Message: Clone + 'a>(
 
 /// The heading of the related column.
 pub fn up_next<'a, Message: 'a>() -> Element<'a, Message> {
-    // TODO(autoplay): the Autoplay switch sat at the right end of this row.
     text("Up Next")
         .size(13)
         .font(theme::FONT_BOLD)

@@ -94,6 +94,8 @@ impl App {
             on_toggle_theme: Message::ToggleTheme,
             signed_in: self.signed_in,
             on_account: Message::AccountPressed,
+            account_name: self.account.as_ref().map(|account| account.name.as_str()),
+            account_avatar: self.account_photo.as_ref(),
             on_back: (!self.back.is_empty()).then_some(Message::Back),
             on_forward: (!self.forward.is_empty()).then_some(Message::Forward),
             on_menu: Message::ToggleNav,
@@ -788,6 +790,13 @@ impl App {
                 subscribed: self.subscribed.contains(&page.channel.id),
                 on_subscribe: Message::SubscribePressed(page.channel.id.clone()),
                 subscribe_notice: self.account_notice.as_deref(),
+                liked: match self.watch_state.rating {
+                    hh_api::Rating::Like => Some(true),
+                    hh_api::Rating::Dislike => Some(false),
+                    hh_api::Rating::None => None,
+                },
+                on_like: Message::RatePressed(hh_api::Rating::Like),
+                on_dislike: Message::RatePressed(hh_api::Rating::Dislike),
             }),
             watch::description(
                 &page.description,
@@ -1464,6 +1473,15 @@ impl App {
             ),
             group("Theme", "Colour scheme for either look.", scheme),
             group("Interface size", "Also Ctrl+plus and Ctrl+minus.", size),
+            group(
+                "Playback",
+                "What happens when a video ends. A playlist always goes on to its next video.",
+                iced::widget::checkbox(self.settings.autoplay)
+                    .label("Autoplay the first Up Next video")
+                    .size(14)
+                    .text_size(13)
+                    .on_toggle(|_| Message::ToggleAutoplay),
+            ),
         ]
         .spacing(24);
         let s = &self.settings;

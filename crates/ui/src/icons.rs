@@ -38,10 +38,12 @@ pub enum Icon {
     ArrowBack,
     ArrowForward,
     Settings,
+    ThumbUp,
+    ThumbDown,
 }
 
 impl Icon {
-    const ALL: [Icon; 26] = [
+    const ALL: [Icon; 28] = [
         Icon::Menu,
         Icon::Search,
         Icon::Home,
@@ -68,6 +70,8 @@ impl Icon {
         Icon::ArrowBack,
         Icon::ArrowForward,
         Icon::Settings,
+        Icon::ThumbUp,
+        Icon::ThumbDown,
     ];
 
     /// The inside of a 24x24 `<svg>`.
@@ -125,6 +129,8 @@ impl Icon {
             Icon::Settings => {
                 r#"<path fill-rule="evenodd" d="M10.3 2h3.4l.5 2.6 1.6.9 2.5-.9 1.7 2.9-2 1.7v1.6l2 1.7-1.7 2.9-2.5-.9-1.6.9-.5 2.6h-3.4l-.5-2.6-1.6-.9-2.5.9-1.7-2.9 2-1.7v-1.6l-2-1.7 1.7-2.9 2.5.9 1.6-.9zM12 6.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z" transform="translate(0 2)"/>"#
             }
+            Icon::ThumbUp => r#"<path d="M2 10h4v11H2zM8 21h9.500a2 2 0 0 0 1.900-1.400l2-6.600A2 2 0 0 0 19.500 10.400H14l1-4.600A1.700 1.700 0 0 0 13.300 3.700L8 10z"/>"#,
+            Icon::ThumbDown => r#"<path d="M22 14h-4V3h4zM16 3H6.500a2 2 0 0 0-1.900 1.400l-2 6.600A2 2 0 0 0 4.500 13.600H10l-1 4.600a1.700 1.700 0 0 0 1.700 2.100L16 14z"/>"#,
             Icon::Moon => r#"<path d="M12.500 3a9 9 0 1 0 8.500 11.500A7 7 0 0 1 12.500 3z"/>"#,
             Icon::Sun => {
                 r#"<circle cx="12" cy="12" r="4.500"/><path d="M11 1.500h2v3.500h-2zM11 19h2v3.500h-2zM1.500 11H5v2H1.500zM19 11h3.500v2H19zM4.900 3.500l2.500 2.500L6 7.400 3.500 4.900zM18 16.600l2.500 2.500-1.400 1.400-2.500-2.500zM3.500 19.100 6 16.600 7.400 18l-2.500 2.500zM16.600 6l2.500-2.500 1.400 1.400L18 7.400z"/>"#

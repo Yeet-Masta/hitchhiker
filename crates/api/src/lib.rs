@@ -36,10 +36,11 @@ use innertube_rs::Innertube;
 
 pub use error::ApiError;
 pub use model::{
-    Caption, CaptionTrack, Captions, ChannelAbout, ChannelLink, ChannelPage, ChannelSummary, ChatBatch, ChatKind, ChatMessage,
+    Account, Caption, CaptionTrack, Captions, ChannelAbout, ChannelLink, ChannelPage, ChannelSummary, ChatBatch, ChatKind, ChatMessage,
     Comment, CommentsPage, FeedMore, FeedPage, HomeMore, HomePage, SearchDate, SearchKind,
     PlaylistPage, PlaylistSummary, PlaylistsPage, SearchLength, SearchOptions, SearchSort, Shelf,
-    SignInCode, Storyboard, StreamKind, StreamOption, VideoPage, VideoSummary, WatchPage,
+    Rating, SignInCode, Storyboard, StreamKind, StreamOption, VideoPage, VideoState, VideoSummary,
+    WatchPage,
 };
 use model::{FeedNext, HomeNext, TopicCursor, TopicState};
 
@@ -843,6 +844,39 @@ impl Client {
         }
     }
 
+    /// The signed-in account's name, handle and picture.
+    pub async fn account(&self) -> Result<Account> {
+        let answer = self
+            .account_request("/account/accounts_list", serde_json::json!({}))
+            .await?;
+        extras::account(&answer)
+            .ok_or_else(|| ApiError::Upstream("no account in the account list".to_owned()))
+    }
+
+    /// Whether the account rated `video_id` and subscribes to its channel.
+    pub async fn video_state(&self, video_id: &str) -> Result<VideoState> {
+        let answer = self
+            .account_request("/next", serde_json::json!({ "videoId": video_id }))
+            .await?;
+        Ok(extras::video_state(&answer))
+    }
+
+    /// Likes or dislikes a video for the account, or with [`Rating::None`]
+    /// takes the rating back.
+    pub async fn set_rating(&self, video_id: &str, rating: Rating) -> Result<()> {
+        let endpoint = match rating {
+            Rating::Like => "/like/like",
+            Rating::Dislike => "/like/dislike",
+            Rating::None => "/like/removelike",
+        };
+        let payload = serde_json::json!({ "target": { "videoId": video_id } });
+        let answer = self.account_request(endpoint, payload).await?;
+        match answer.get("error") {
+            Some(error) => Err(ApiError::Upstream(format!("YouTube refused: {error}"))),
+            None => Ok(()),
+        }
+    }
+
     /// The account's home page: its first screen of shelves and the next
     /// two, about as much as YouTube's own home page shows before scrolling.
     /// `ACCOUNT_PAGES` pages of the account's recommendations: the first
@@ -1529,8 +1563,7 @@ fn avatar<'a>(sizes: impl Iterator<Item = (Option<u32>, &'a String)>) -> Option<
 // Out of scope for the MVP. innertube-rs already has the endpoints named
 // below; each needs a model type in `model.rs` and a method on `Client`.
 //
-// TODO(accounts): liking videos (`Innertube::like`), the account's name and
-//   avatar, and whether a channel is already subscribed to.
+// TODO(accounts): saving videos to the account's playlists.
 // TODO(comment replies): only the first page of a comment's replies is
 //   fetched; long threads have continuations.
 // TODO(downloads): `Innertube::download(video_id, &filter)` streams bytes.

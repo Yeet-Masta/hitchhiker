@@ -4,7 +4,7 @@
 //! search box starts exactly where page content does.
 
 use iced::border::{self, Border};
-use iced::widget::{button, column, container, row, space, text, text_input};
+use iced::widget::{button, column, container, image, row, space, text, text_input};
 use iced::{Center, Element, Length, Padding, Theme};
 
 use crate::icons::{self, Icon};
@@ -61,6 +61,9 @@ pub struct Masthead<'a, Message> {
     /// Decides whether the account button reads "Sign in" or "Sign out".
     pub signed_in: bool,
     pub on_account: Message,
+    /// The signed-in account's name and picture, beside the button.
+    pub account_name: Option<&'a str>,
+    pub account_avatar: Option<&'a image::Handle>,
     /// The modern skin's history arrows and side bar toggle; `None` greys
     /// an arrow out.
     pub on_back: Option<Message>,
@@ -177,6 +180,7 @@ pub fn masthead<'a, Message: Clone + 'a>(m: Masthead<'a, Message>) -> Element<'a
         upload,
         space().width(Length::Fill),
         theme_toggle,
+        account_badge(m.account_name, m.account_avatar, 11.0, 24.0),
         sign_in,
     ]
     .spacing(10)
@@ -198,6 +202,28 @@ pub fn masthead<'a, Message: Clone + 'a>(m: Masthead<'a, Message>) -> Element<'a
             .style(theme::fill(theme::masthead_border())),
     ]
     .into()
+}
+
+/// The account's picture and name; nothing when signed out.
+fn account_badge<'a, Message: 'a>(
+    name: Option<&'a str>,
+    avatar: Option<&'a image::Handle>,
+    size: f32,
+    picture: f32,
+) -> Element<'a, Message> {
+    let mut badge = row![].spacing(8).align_y(Center);
+    if let Some(name) = name {
+        badge = badge.push(text(name).size(size).color(theme::text_strong()));
+    }
+    if let Some(avatar) = avatar {
+        badge = badge.push(
+            image(avatar.clone())
+                .width(picture)
+                .height(picture)
+                .border_radius(picture / 2.0),
+        );
+    }
+    badge.into()
 }
 
 /// A round, flat icon button of the modern bar.
@@ -298,6 +324,7 @@ fn modern<'a, Message: Clone + 'a>(m: Masthead<'a, Message>) -> Element<'a, Mess
         search,
         space().width(Length::Fill),
         round(if m.dark { Icon::Sun } else { Icon::Moon }, Some(m.on_toggle_theme)),
+        account_badge(m.account_name, m.account_avatar, 13.0, 32.0),
         account,
     ]
     .spacing(MODERN_SPACING)

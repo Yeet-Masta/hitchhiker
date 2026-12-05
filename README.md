@@ -17,11 +17,15 @@ Works today:
   channels above the videos, and more results as you scroll
 - Watch page: player, title, channel row with subscriber count, view and like
   counts, upload date, description, comments with their replies, "Up Next"
-  related videos with "Show more"
+  related videos that keep loading as you scroll
 - Channel pages (click a channel's name on a watch page or in results): the
   channel art, and Videos, Playlists and About tabs (description, links,
   joined date, view count)
-- Playlist pages: the numbered list of a playlist's videos, "Play all"
+- Playlist pages: the numbered list of a playlist's videos. "Play all" plays
+  them in order with the queue beside the player; playlists also appear in
+  search results
+- Autoplay: when a video ends, the first "Up Next" video plays (switch it in
+  the Up Next heading or in Settings)
 - Playback from 144p to 2160p with seeking, volume and mute; the quality
   button in the control bar opens a menu of the resolutions (starts at 720p).
   Clicking the picture pauses and resumes; a double click goes fullscreen.
@@ -34,7 +38,9 @@ Works today:
 - Subtitles in any language the video has (the CC button's menu), fullscreen,
   live streams with their live chat
 - Signing in with a Google account (see below): your home feed, Subscriptions,
-  Watch History, and subscribing to channels
+  Watch History, subscribing to channels, liking and disliking videos, and the
+  account's name and picture in the masthead. The watch page shows whether
+  you already like the video and subscribe to its channel
 - Light and dark colour schemes (the sun/moon button in the masthead)
 - Two looks, switched in Settings (the side bar's last item): Hitchhiker's
   2013-2014 layout, or a flat modern one in the manner of FreeTube (a fixed
@@ -237,12 +243,11 @@ cargo run -p hh-player --example play_url       # player only
   all the way to the screen (about half the CPU of the copying path at
   2160p60); `HH_ZEROCOPY=off` turns that off. Other GPUs decode in hardware
   but copy each frame through system memory. HDR streams are not offered.
-- **Accounts.** Whether you already subscribe to a channel is not known:
-  the button always starts as "Subscribe" and only reflects what was done in
-  this session. Liking, saving to playlists and the account's name are not
-  there.
+- **Accounts.** Whether you subscribe to a channel is known on watch pages
+  only; elsewhere the button starts as "Subscribe". Saving to playlists is
+  not there.
   YouTube accepts the TV sign-in only from its TV client, so the account's
-  home, Subscriptions, History and subscribing are read from TV pages
+  home, Subscriptions, History, ratings and subscribing go through TV pages
   (`crates/api/src/tv.rs`); Shorts on them are left out. Everything else is
   fetched anonymously, signed in or not.
 - **Comments** show the first page of a comment's replies only. **Live
@@ -266,21 +271,20 @@ cargo run -p hh-player --example play_url       # player only
   counts end in "…" where they are cut (laid out with the same shaper iced
   draws with); other text wraps. The Share / Add to tabs and Upload are
   labels only.
-- **Playlists** play one video at a time: "Play all" starts the first, with
-  no queue or autoplay. Search results leave playlists out.
+- **Playlists.** Mixes (YouTube's generated `RD…` playlists) are left out
+  of search results; their pages do not open anonymously.
 - **Watch progress** is kept on this computer only; YouTube's own watch
   history (signed in) is not read for it.
 
-Out of scope for now, marked `TODO(...)` in the code: downloads, autoplay,
-uploads, liking and saving to playlists.
+Out of scope for now, marked `TODO(...)` in the code: downloads, uploads,
+saving to playlists, the Share tab.
 
 ## Next steps
 
 1. Zero-copy display for VA-API (Intel, AMD), as there now is for NVIDIA.
-2. Account polish: like/dislike, the subscribed state of a channel, the
-   account's name and avatar in the masthead.
-3. A playlist queue with autoplay; playlists in search results.
-4. Infinite scroll in place of the remaining "Show more" buttons.
+   Linux only; not started.
+2. Saving videos to the account's playlists, and the Share tab.
+3. Subscribed state on channel pages, not just watch pages.
 
 ## Credits
 
