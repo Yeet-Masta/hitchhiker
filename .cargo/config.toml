@@ -1,0 +1,4 @@
+# The C runtime linked in, so the executable runs on a Windows without the
+# Visual C++ Redistributable. FFmpeg's DLLs bring their own runtime.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

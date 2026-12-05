@@ -1,0 +1,36 @@
+[package]
+name = "hh-player"
+description = "Backend-agnostic video playback for iced"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["oxivideo"]
+# `IcedVideoPlayerBackend`: iced_video_player (GStreamer playbin). Opt-in;
+# needs the GStreamer development packages at build time.
+gstreamer = ["dep:iced_video_player", "dep:url", "dep:gst", "dep:gst-app"]
+# `OxiVideoBackend`: our oxivideo fork (FFmpeg decoding) plus cpal for sound.
+# Needs the FFmpeg development packages and libclang at build time.
+oxivideo = ["dep:gpu-video", "dep:cpal", "dep:ash", "dep:libloading"]
+
+[dependencies]
+iced = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }
+iced_video_player = { git = "https://github.com/jazzfool/iced_video_player", rev = "a822ce08757c949a5e49298e63c5ad2e16c2bd3c", optional = true }
+url = { version = "2", optional = true }
+# Same major versions iced_video_player uses, so the types unify. Only needed
+# to build the fixed-size pipeline for adaptive streams (see backend/ivp.rs).
+gst = { package = "gstreamer", version = "0.23", optional = true }
+gst-app = { package = "gstreamer-app", version = "0.23", optional = true }
+# The fork of https://github.com/AdrianEddy/oxivideo, branch `player`.
+gpu-video = { path = "../../vendor/oxivideo", default-features = false, features = ["ffmpeg"], optional = true }
+cpal = { version = "0.17", optional = true }
+# For showing hardware-decoded frames without copying them through system
+# memory (backend/oxi/zerocopy.rs). `ash` must be the version wgpu-hal uses,
+# since handles are passed between the two; `libloading` opens the CUDA
+# driver library, which is only there on machines with an NVIDIA GPU.
+ash = { version = "0.38", optional = true }
+libloading = { version = "0.8", optional = true }

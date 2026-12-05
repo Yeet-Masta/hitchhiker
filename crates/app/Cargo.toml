@@ -1,0 +1,34 @@
+[package]
+name = "hh-app"
+description = "A native desktop YouTube client with the 2013-2014 Hitchhiker layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "hitchhiker"
+path = "src/main.rs"
+
+[features]
+default = ["oxivideo"]
+# Both are forwarded to hh-player. `--no-default-features` gives a UI-only
+# binary that needs neither FFmpeg nor GStreamer to build.
+#
+# oxivideo: FFmpeg decoding through our oxivideo fork; plays every resolution.
+oxivideo = ["hh-player/oxivideo"]
+# gstreamer: iced_video_player, a second backend limited to 360p and one
+# unseekable adaptive stream. Not built unless asked for (`--features
+# gstreamer`); when it is, HH_PLAYER=gstreamer selects it at run time.
+gstreamer = ["hh-player/gstreamer"]
+
+[dependencies]
+hh-api = { workspace = true }
+hh-ui = { workspace = true }
+hh-player = { workspace = true, default-features = false }
+iced = { workspace = true }
+log = { workspace = true }
+
+[build-dependencies]
+# The .exe's icon and version details, from assets/hitchhiker.ico.
+winresource = "0.1"

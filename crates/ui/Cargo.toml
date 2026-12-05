@@ -1,0 +1,10 @@
+[package]
+name = "hh-ui"
+description = "Hitchhiker-era (2013-2014) YouTube look for iced: theme and widgets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+iced = { workspace = true }

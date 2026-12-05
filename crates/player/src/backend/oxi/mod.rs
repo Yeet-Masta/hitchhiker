@@ -1,0 +1,461 @@
+//! `OxiVideoBackend`: playback built on our fork of
+//! <https://github.com/AdrianEddy/oxivideo> (crate name `gpu-video`).
+//!
+//! oxivideo is a decoding library, not a player, so this module supplies
+//! everything around it:
+//!
+//! | Concern           | Where                                                    |
+//! |-------------------|----------------------------------------------------------|
+//! | Network + demux   | FFmpeg, inside `gpu_video::Decoder` ([`worker`])          |
+//! | Decode + convert  | one thread per input URL ([`worker`])                     |
+//! | Audio output      | cpal ([`audio`])                                          |
+//! | Clock / A-V sync  | the sound card's consumption drives it ([`shared`])       |
+//! | Surface           | iced `shader` widget, YUV to RGB on the GPU ([`surface`]) |
+//!
+//! Unlike the GStreamer backend it opens audio and video as separate inputs
+//! ([`MediaSource::Split`]), plays one chosen resolution of an HLS manifest
+//! ([`MediaSource::Manifest`]), and can seek in both. Those are the two ways
+//! YouTube serves everything above 360p.
+//!
+//! No `gpu_video`, FFmpeg, cpal or wgpu type leaves this module.
+
+mod audio;
+mod shared;
+mod stretch;
+mod surface;
+mod worker;
+mod zerocopy;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use iced::widget::{shader, Space};
+use iced::Length;
+
+use self::shared::Shared;
+use self::worker::{Command, Input, Status};
+use crate::{
+    Capabilities, MediaSource, PlaybackState, PlayerError, PlayerEvent, SurfaceEvent, VideoBackend,
+};
+
+/// Variant played from a manifest when the caller names no resolution.
+const DEFAULT_MANIFEST_HEIGHT: u32 = 1080;
+/// How often playback statistics go to the debug log.
+const REPORT_INTERVAL: Duration = Duration::from_secs(5);
+/// A stall shorter than this is not worth a spinner.
+const STALL_THRESHOLD: Duration = Duration::from_millis(400);
+
+static NEXT_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The speeds YouTube offers range over this.
+const MIN_SPEED: f64 = 0.25;
+const MAX_SPEED: f64 = 2.0;
+
+pub struct OxiVideoBackend {
+    session: Option<Session>,
+    state: PlaybackState,
+    volume: f64,
+    muted: bool,
+    speed: f64,
+}
+
+/// Everything belonging to one loaded source.
+struct Session {
+    shared: Arc<Shared>,
+    commands: Vec<Sender<Command>>,
+    status: Receiver<Status>,
+    /// Keeps the sound card stream alive.
+    _audio: Option<audio::Output>,
+    /// Workers that have not reported `Opened` yet.
+    opening: usize,
+    loaded: bool,
+    want_play: bool,
+    duration: Option<Duration>,
+    size: Option<(u32, u32)>,
+    stalled_since: Option<Instant>,
+    last_report: Instant,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Workers notice the flag (FFmpeg polls it during network I/O) and
+        // exit on their own; joining here could block the UI on a slow read.
+        self.shared.interrupt.store(true, Ordering::Relaxed);
+        self.shared.wake_workers();
+    }
+}
+
+impl OxiVideoBackend {
+    pub fn new() -> Self {
+        Self {
+            session: None,
+            state: PlaybackState::Idle,
+            volume: 1.0,
+            muted: false,
+            speed: 1.0,
+        }
+    }
+
+    fn effective_volume(&self) -> f32 {
+        if self.muted {
+            0.0
+        } else {
+            self.volume as f32
+        }
+    }
+
+    fn set_state(&mut self, state: PlaybackState, events: &mut Vec<PlayerEvent>) {
+        if self.state != state {
+            self.state = state.clone();
+            events.push(PlayerEvent::StateChanged(state));
+        }
+    }
+
+    fn fail(&mut self, message: String, events: &mut Vec<PlayerEvent>) {
+        log::warn!("oxivideo backend: {message}");
+        self.session = None;
+        events.push(PlayerEvent::Error(message.clone()));
+        self.set_state(PlaybackState::Failed(message), events);
+    }
+}
+
+impl Default for OxiVideoBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn check_url(url: &str) -> Result<(), PlayerError> {
+    if url.trim().is_empty() {
+        return Err(PlayerError::InvalidSource("empty URL".to_owned()));
+    }
+    Ok(())
+}
+
+impl VideoBackend for OxiVideoBackend {
+    fn name(&self) -> &'static str {
+        "oxivideo (FFmpeg)"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            split_streams: true,
+            // One variant is chosen when the manifest is opened and kept;
+            // there is no switching with the available bandwidth.
+            adaptive_manifests: true,
+            manifest_variants: true,
+        }
+    }
+
+    fn load(&mut self, source: MediaSource) -> Result<(), PlayerError> {
+        let (video_url, audio_url, max_height) = match &source {
+            MediaSource::Muxed { url } => (url.clone(), None, None),
+            MediaSource::Split {
+                video_url,
+                audio_url,
+            } => (video_url.clone(), Some(audio_url.clone()), None),
+            MediaSource::Manifest { url, max_height } => (
+                url.clone(),
+                None,
+                Some(max_height.unwrap_or(DEFAULT_MANIFEST_HEIGHT)),
+            ),
+        };
+        check_url(&video_url)?;
+        if let Some(url) = &audio_url {
+            check_url(url)?;
+        }
+
+        self.session = None;
+
+        // Without a sound card the video still plays, on a wall clock.
+        let device = audio::Device::open_default()
+            .inspect_err(|e| log::warn!("playing without sound: {e}"))
+            .ok();
+        let (sample_rate, channels) = device
+            .as_ref()
+            .map_or((48_000, 2), |d| (d.sample_rate(), d.channels()));
+        let shared = Arc::new(Shared::new(
+            NEXT_SURFACE_ID.fetch_add(1, Ordering::Relaxed),
+            sample_rate,
+            channels,
+            self.effective_volume(),
+        ));
+        shared.clock().set_rate(self.speed);
+        let audio = device.and_then(|device| {
+            device
+                .start(shared.clone())
+                .inspect_err(|e| log::warn!("playing without sound: {e}"))
+                .ok()
+        });
+        let with_audio = audio.is_some();
+        // Assume every requested kind exists until a worker says otherwise,
+        // so that sound does not start before the picture's input is open.
+        shared.has_video.store(true, Ordering::Relaxed);
+        shared.has_audio.store(with_audio, Ordering::Relaxed);
+
+        let mut inputs = vec![Input {
+            url: video_url,
+            video: true,
+            audio: with_audio && audio_url.is_none(),
+            max_height,
+        }];
+        if let Some(url) = audio_url.filter(|_| with_audio) {
+            inputs.push(Input {
+                url,
+                video: false,
+                audio: true,
+                max_height: None,
+            });
+        }
+
+        let (status_tx, status) = mpsc::channel();
+        let opening = inputs.len();
+        let commands = inputs
+            .into_iter()
+            .map(|input| {
+                let (tx, rx) = mpsc::channel();
+                worker::spawn(input, shared.clone(), rx, status_tx.clone());
+                tx
+            })
+            .collect();
+
+        self.session = Some(Session {
+            shared,
+            commands,
+            status,
+            _audio: audio,
+            opening,
+            loaded: false,
+            want_play: true,
+            duration: None,
+            size: None,
+            stalled_since: None,
+            last_report: Instant::now(),
+        });
+        self.state = PlaybackState::Loading;
+        Ok(())
+    }
+
+    fn unload(&mut self) {
+        self.session = None;
+        self.state = PlaybackState::Idle;
+    }
+
+    fn play(&mut self) {
+        if self.state == PlaybackState::Ended {
+            // Restart from the beginning; `seek` leaves the state at Paused.
+            if self.seek(Duration::ZERO).is_err() {
+                return;
+            }
+        }
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        session.want_play = true;
+        session.stalled_since = None;
+        session.shared.paused.store(false, Ordering::Relaxed);
+        if session.loaded {
+            session.shared.free_run();
+            self.state = PlaybackState::Playing;
+        }
+    }
+
+    fn pause(&mut self) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        session.want_play = false;
+        session.shared.paused.store(true, Ordering::Relaxed);
+        session.shared.clock().freeze();
+        if session.loaded && self.state != PlaybackState::Ended {
+            self.state = PlaybackState::Paused;
+        }
+    }
+
+    fn seek(&mut self, position: Duration) -> Result<(), PlayerError> {
+        let Some(session) = self.session.as_mut().filter(|s| s.loaded) else {
+            return Err(PlayerError::NotLoaded);
+        };
+        let position = session.duration.map_or(position, |d| position.min(d));
+        let position_us = position.as_micros() as i64;
+
+        let serial = session.shared.begin_seek(position_us);
+        for commands in &session.commands {
+            // A worker that is gone has already reported why.
+            let _ = commands.send(Command::Seek {
+                position_us,
+                serial,
+            });
+        }
+        session.shared.wake_workers();
+        session.stalled_since = None;
+
+        if self.state == PlaybackState::Ended {
+            // Scrubbing back from the end shows the new position and waits.
+            session.want_play = false;
+            self.state = PlaybackState::Paused;
+        }
+        Ok(())
+    }
+
+    fn set_volume(&mut self, volume: f64) {
+        self.volume = volume.clamp(0.0, 1.0);
+        if let Some(session) = &self.session {
+            session.shared.set_volume(self.effective_volume());
+        }
+    }
+
+    fn volume(&self) -> f64 {
+        self.volume
+    }
+
+    fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        if let Some(session) = &self.session {
+            session.shared.set_volume(self.effective_volume());
+        }
+    }
+
+    fn muted(&self) -> bool {
+        self.muted
+    }
+
+    fn set_speed(&mut self, speed: f64) {
+        self.speed = speed.clamp(MIN_SPEED, MAX_SPEED);
+        if let Some(session) = &self.session {
+            session.shared.clock().set_rate(self.speed);
+        }
+    }
+
+    fn speed(&self) -> f64 {
+        self.speed
+    }
+
+    fn position(&self) -> Duration {
+        let Some(session) = &self.session else {
+            return Duration::ZERO;
+        };
+        if self.state == PlaybackState::Ended {
+            if let Some(duration) = session.duration {
+                return duration;
+            }
+        }
+        let position = Duration::from_micros(session.shared.clock().position_us().max(0) as u64);
+        session.duration.map_or(position, |d| position.min(d))
+    }
+
+    fn duration(&self) -> Option<Duration> {
+        self.session.as_ref().and_then(|s| s.duration)
+    }
+
+    fn state(&self) -> PlaybackState {
+        self.state.clone()
+    }
+
+    fn video_size(&self) -> Option<(u32, u32)> {
+        self.session.as_ref().and_then(|s| s.size)
+    }
+
+    fn view(&self) -> iced::Element<'_, SurfaceEvent> {
+        match &self.session {
+            Some(session) => shader(surface::Surface {
+                shared: session.shared.clone(),
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+            None => Space::new().width(Length::Fill).height(Length::Fill).into(),
+        }
+    }
+
+    fn on_surface_event(&mut self, _event: SurfaceEvent) -> Vec<PlayerEvent> {
+        // The surface redraws itself; everything observable happens in `tick`.
+        Vec::new()
+    }
+
+    fn tick(&mut self) -> Vec<PlayerEvent> {
+        let mut events = Vec::new();
+        let Some(session) = &mut self.session else {
+            return events;
+        };
+
+        let mut failure = None;
+        while let Ok(status) = session.status.try_recv() {
+            match status {
+                Status::Opened { duration_us, size } => {
+                    session.opening = session.opening.saturating_sub(1);
+                    let duration = duration_us
+                        .filter(|us| *us > 0)
+                        .map(|us| Duration::from_micros(us as u64));
+                    // Audio and video tracks differ slightly; show the longer.
+                    session.duration = session.duration.max(duration);
+                    session.size = session.size.or(size);
+                }
+                Status::Failed(message) => failure = Some(message),
+            }
+        }
+        if let Some(message) = failure {
+            self.fail(message, &mut events);
+            return events;
+        }
+
+        if !session.loaded {
+            if session.opening == 0 && session.shared.video_ready() {
+                session.loaded = true;
+                events.push(PlayerEvent::Loaded {
+                    duration: session.duration,
+                });
+                let state = if session.want_play {
+                    PlaybackState::Playing
+                } else {
+                    PlaybackState::Paused
+                };
+                self.set_state(state, &mut events);
+            }
+            return events;
+        }
+
+        if matches!(
+            self.state,
+            PlaybackState::Playing | PlaybackState::Buffering
+        ) {
+            // The surface advances the frame queue when it is drawn. Scrolled
+            // out of view it is not drawn, and a full queue would stall the
+            // decoder and, with it, the sound: advance it from here as well.
+            let _ = session.shared.present();
+            if session.last_report.elapsed() >= REPORT_INTERVAL {
+                session.last_report = Instant::now();
+                log::debug!(
+                    "at {:.1?}: {} frames shown, {} dropped as late",
+                    Duration::from_micros(session.shared.clock().position_us().max(0) as u64),
+                    session.shared.frames_shown.load(Ordering::Relaxed),
+                    session.shared.frames_skipped.load(Ordering::Relaxed),
+                );
+            }
+            if session.shared.finished() {
+                session.shared.paused.store(true, Ordering::Relaxed);
+                session.shared.clock().freeze();
+                session.want_play = false;
+                events.push(PlayerEvent::EndOfStream);
+                self.set_state(PlaybackState::Ended, &mut events);
+                return events;
+            }
+
+            let state = if session.shared.clock().is_running() {
+                session.stalled_since = None;
+                PlaybackState::Playing
+            } else {
+                let since = *session.stalled_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= STALL_THRESHOLD {
+                    PlaybackState::Buffering
+                } else {
+                    self.state.clone()
+                }
+            };
+            self.set_state(state, &mut events);
+        }
+        events
+    }
+}

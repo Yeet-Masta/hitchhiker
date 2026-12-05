@@ -1,0 +1,21 @@
+[package]
+name = "hh-api"
+description = "The application's view of YouTube. The only crate that depends on innertube-rs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Reading two fields innertube-rs does not model, and storing sign-in tokens.
+serde_json = "1"
+# InnerTube is an unofficial, unversioned API. Pinned to an exact commit so a
+# parser change upstream is always a deliberate bump here.
+innertube-rs = { git = "https://github.com/caya8205-2/innertube-rs", rev = "8c212dbbb6b7eabed09d1201ede48fc2010e5a55" }
+# Return YouTube Dislike, SponsorBlock and DeArrow (`community`): their own
+# client, the same reqwest innertube-rs already builds.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip"] }
+sha2 = "0.10"
+thiserror = { workspace = true }
+log = { workspace = true }
+tokio = { workspace = true }

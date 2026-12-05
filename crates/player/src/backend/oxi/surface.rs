@@ -1,0 +1,573 @@
+//! The video surface: an iced `shader` widget that uploads the current frame
+//! as three single-channel textures and converts YUV to RGB on the GPU.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+
+use iced::wgpu;
+use iced::widget::shader::{self, Action, Viewport};
+use iced::{mouse, window, Event, Rectangle};
+
+use super::shared::{Shared, VideoFrame};
+use super::zerocopy;
+use crate::SurfaceEvent;
+
+/// How soon to look again while no frame is waiting to be shown (loading,
+/// buffering, or the queue ran dry), and the longest wait between redraws.
+const POLL_WITHOUT_FRAME: std::time::Duration = std::time::Duration::from_millis(10);
+
+pub(super) struct Surface {
+    pub shared: Arc<Shared>,
+}
+
+impl shader::Program<SurfaceEvent> for Surface {
+    type State = ();
+    type Primitive = FramePrimitive;
+
+    fn update(
+        &self,
+        _state: &mut Self::State,
+        event: &Event,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Option<Action<SurfaceEvent>> {
+        // While playing, every presented frame schedules a redraw for when
+        // the next one is due. Redrawing at every refresh instead repaints
+        // the whole window two or three times per video frame on a fast
+        // display (60 fps video, 165 Hz panel) for nothing.
+        match event {
+            Event::Window(window::Event::RedrawRequested(now))
+                if !self.shared.paused.load(Ordering::Relaxed) =>
+            {
+                let wait = self
+                    .shared
+                    .next_due()
+                    .unwrap_or(POLL_WITHOUT_FRAME)
+                    .min(POLL_WITHOUT_FRAME);
+                Some(Action::request_redraw_at(*now + wait))
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        _cursor: mouse::Cursor,
+        _bounds: Rectangle,
+    ) -> Self::Primitive {
+        FramePrimitive {
+            frame: self.shared.present(),
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+pub(super) struct FramePrimitive {
+    shared: Arc<Shared>,
+    frame: Option<Arc<VideoFrame>>,
+}
+
+impl std::fmt::Debug for FramePrimitive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FramePrimitive")
+            .field("surface", &self.shared.id)
+            .field("frame", &self.frame)
+            .finish()
+    }
+}
+
+impl shader::Primitive for FramePrimitive {
+    type Pipeline = Pipeline;
+
+    fn prepare(
+        &self,
+        pipeline: &mut Pipeline,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bounds: &Rectangle,
+        _viewport: &Viewport,
+    ) {
+        // The decode thread may be waiting for textures it can decode into.
+        pipeline.provide_shared_textures(device, &self.shared);
+        let Some(frame) = &self.frame else {
+            return;
+        };
+        match &frame.gpu {
+            Some(slot) => pipeline.show_shared(queue, self.shared.id, frame, slot, bounds),
+            None => pipeline.upload(device, queue, self.shared.id, frame, bounds),
+        }
+    }
+
+    fn draw(&self, pipeline: &Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
+        let surface = self.shared.id;
+        let shared = pipeline
+            .shared_targets
+            .get(&surface)
+            .and_then(|target| target.bind_groups.get(target.showing?));
+        let bind_group = shared.or_else(|| pipeline.targets.get(&surface).map(|t| &t.bind_group));
+        if let Some(bind_group) = bind_group {
+            render_pass.set_pipeline(&pipeline.pipeline);
+            render_pass.set_bind_group(0, bind_group, &[]);
+            render_pass.draw(0..6, 0..1);
+        }
+        true
+    }
+}
+
+/// GPU resources of one surface.
+struct Target {
+    textures: [wgpu::Texture; 3],
+    uniforms: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    /// Frame width, height and plane arrangement the textures were made for.
+    layout: (u32, u32, bool),
+    uploaded: u64,
+    /// Cleared by `trim`; a target nobody drew for a frame is released.
+    used: bool,
+}
+
+/// A surface's textures that the decoder writes into directly (`zerocopy`).
+struct SharedTarget {
+    textures: zerocopy::Textures,
+    /// One per texture slot, in slot order.
+    bind_groups: Vec<wgpu::BindGroup>,
+    uniforms: wgpu::Buffer,
+    /// The slot on screen; `None` while frames arrive the copying way.
+    showing: Option<usize>,
+    /// The playback session these belong to; they go when it does.
+    session: Weak<Shared>,
+}
+
+pub(super) struct Pipeline {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    linear_target: bool,
+    targets: HashMap<u64, Target>,
+    shared_targets: HashMap<u64, SharedTarget>,
+    /// Frames drawn from a shared texture, each with the number of the
+    /// prepare that last drew it. Holding a frame keeps its texture slot
+    /// from going back to the decoder until the GPU is done sampling it:
+    /// releasing it as soon as the next frame came along let the decoder
+    /// write into a texture a queued draw still read, which showed as a
+    /// black frame at 1440p and up.
+    held: VecDeque<(u64, Arc<VideoFrame>)>,
+    /// Numbers the prepares that drew a shared frame.
+    prepared: u64,
+    /// Every prepare up to this number has its GPU work finished.
+    finished: Arc<AtomicU64>,
+}
+
+/// Frames held past this are let go regardless, so a stalled callback
+/// cannot starve the decoder of slots.
+const MAX_HELD: usize = 8;
+
+const UNIFORM_BYTES: usize = 4 * 4 * 4;
+
+impl shader::Pipeline for Pipeline {
+    fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hh-player yuv shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("yuv.wgsl").into()),
+        });
+
+        let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hh-player yuv layout"),
+            entries: &[
+                texture_entry(0),
+                texture_entry(1),
+                texture_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hh-player yuv pipeline layout"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hh-player yuv pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            multiview: None,
+            cache: None,
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("hh-player yuv sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        Self {
+            pipeline,
+            layout,
+            sampler,
+            linear_target: format.is_srgb(),
+            targets: HashMap::new(),
+            shared_targets: HashMap::new(),
+            held: VecDeque::new(),
+            prepared: 0,
+            finished: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn trim(&mut self) {
+        self.targets
+            .retain(|_, target| std::mem::take(&mut target.used));
+        // Not by use: the decoder keeps writing into these while the
+        // surface is scrolled out of view.
+        self.shared_targets
+            .retain(|_, target| target.session.strong_count() > 0);
+    }
+}
+
+impl Pipeline {
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface: u64,
+        frame: &VideoFrame,
+        bounds: &Rectangle,
+    ) {
+        let layout = (frame.width, frame.height, frame.interleaved);
+        if self
+            .targets
+            .get(&surface)
+            .is_none_or(|t| t.layout != layout)
+        {
+            let target = self.create_target(device, frame);
+            self.targets.insert(surface, target);
+        }
+        if let Some(shared) = self.shared_targets.get_mut(&surface) {
+            shared.showing = None;
+        }
+        let uniforms = self.uniforms(frame, bounds);
+        let Some(target) = self.targets.get_mut(&surface) else {
+            return;
+        };
+        target.used = true;
+
+        if target.uploaded != frame.id {
+            target.uploaded = frame.id;
+            for (index, (texture, (data, width, height))) in
+                target.textures.iter().zip(&frame.planes).enumerate()
+            {
+                let bytes_per_pixel = if frame.interleaved && index == 1 {
+                    2
+                } else {
+                    1
+                };
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(*width * bytes_per_pixel),
+                        rows_per_image: Some(*height),
+                    },
+                    wgpu::Extent3d {
+                        width: *width,
+                        height: *height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+
+        queue.write_buffer(&target.uniforms, 0, &uniforms);
+    }
+
+    /// The shader's uniform block for drawing `frame` into `bounds`.
+    fn uniforms(&self, frame: &VideoFrame, bounds: &Rectangle) -> [u8; UNIFORM_BYTES] {
+        // Fit the picture inside the bounds, keeping its aspect ratio.
+        let picture = frame.width as f32 / frame.height.max(1) as f32;
+        let area = bounds.width / bounds.height.max(1.0);
+        let (sx, sy) = if picture > area {
+            (1.0, area / picture)
+        } else {
+            (picture / area, 1.0)
+        };
+        let linear = if self.linear_target { 1.0 } else { 0.0 };
+        let values: [[f32; 4]; 4] = [
+            [sx, sy, linear, if frame.interleaved { 1.0 } else { 0.0 }],
+            frame.matrix[0],
+            frame.matrix[1],
+            frame.matrix[2],
+        ];
+        let mut bytes = [0u8; UNIFORM_BYTES];
+        for (chunk, value) in bytes
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(values.iter().flatten())
+        {
+            *chunk = value.to_ne_bytes();
+        }
+        bytes
+    }
+
+    /// Creates the textures the decode thread asked for, if it did.
+    fn provide_shared_textures(&mut self, device: &wgpu::Device, shared: &Arc<Shared>) {
+        let mut link = shared.gpu();
+        let Some((width, height)) = link.wanted.filter(|_| !link.failed) else {
+            return;
+        };
+        if link
+            .pool
+            .as_ref()
+            .is_some_and(|pool| (pool.width, pool.height) == (width, height))
+        {
+            return;
+        }
+        let textures = match zerocopy::Textures::create(device, width, height) {
+            Ok(textures) => textures,
+            Err(error) => {
+                log::info!("showing frames without copying is not possible: {error}");
+                link.failed = true;
+                return;
+            }
+        };
+        log::debug!("created shared textures for {width}x{height} frames");
+        link.pool = Some(textures.pool.clone());
+        drop(link);
+
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hh-player yuv uniforms"),
+            size: UNIFORM_BYTES as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // The layout has a third texture for planar frames; these have two.
+        let unused = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("hh-player unused plane"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_groups = textures
+            .slots
+            .iter()
+            .map(|[luma, chroma]| {
+                let luma = luma.create_view(&wgpu::TextureViewDescriptor::default());
+                let chroma = chroma.create_view(&wgpu::TextureViewDescriptor::default());
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("hh-player shared bind group"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&luma),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&chroma),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&unused),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: uniforms.as_entire_binding(),
+                        },
+                    ],
+                })
+            })
+            .collect();
+        self.shared_targets.insert(
+            shared.id,
+            SharedTarget {
+                textures,
+                bind_groups,
+                uniforms,
+                showing: None,
+                session: Arc::downgrade(shared),
+            },
+        );
+    }
+
+    /// Puts a frame that is already in one of the shared textures on screen.
+    fn show_shared(
+        &mut self,
+        queue: &wgpu::Queue,
+        surface: u64,
+        frame: &Arc<VideoFrame>,
+        slot: &zerocopy::Slot,
+        bounds: &Rectangle,
+    ) {
+        self.hold(queue, frame);
+        let uniforms = self.uniforms(frame, bounds);
+        let Some(target) = self.shared_targets.get_mut(&surface) else {
+            return;
+        };
+        // A frame from a pool that has since been replaced (the resolution
+        // changed) has no textures any more; the last picture stays up.
+        if target.textures.pool.id != slot.pool.id {
+            return;
+        }
+        target.showing = Some(slot.index);
+        queue.write_buffer(&target.uniforms, 0, &uniforms);
+    }
+
+    /// Keeps `frame` until the GPU has finished the work this prepare is
+    /// about to submit, and lets go of frames whose draws are done.
+    fn hold(&mut self, queue: &wgpu::Queue, frame: &Arc<VideoFrame>) {
+        self.prepared += 1;
+        let mark = self.prepared;
+        let finished = self.finished.clone();
+        // Registered before this frame's commands are submitted, so it
+        // fires once everything drawn by earlier prepares is done.
+        queue.on_submitted_work_done(move || {
+            finished.fetch_max(mark - 1, Ordering::Release);
+        });
+        match self.held.back_mut() {
+            Some((last, held)) if Arc::ptr_eq(held, frame) => *last = mark,
+            _ => self.held.push_back((mark, frame.clone())),
+        }
+        let done = self.finished.load(Ordering::Acquire);
+        while self
+            .held
+            .front()
+            .is_some_and(|(drawn, _)| *drawn <= done || self.held.len() > MAX_HELD)
+        {
+            self.held.pop_front();
+        }
+    }
+
+    fn create_target(&self, device: &wgpu::Device, frame: &VideoFrame) -> Target {
+        let textures = [0, 1, 2].map(|i| {
+            let (_, width, height) = frame.planes[i];
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("hh-player yuv plane"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: if frame.interleaved && i == 1 {
+                    wgpu::TextureFormat::Rg8Unorm
+                } else {
+                    wgpu::TextureFormat::R8Unorm
+                },
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        });
+        let views = [0, 1, 2]
+            .map(|i: usize| textures[i].create_view(&wgpu::TextureViewDescriptor::default()));
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hh-player yuv uniforms"),
+            size: UNIFORM_BYTES as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hh-player yuv bind group"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&views[0]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&views[1]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&views[2]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: uniforms.as_entire_binding(),
+                },
+            ],
+        });
+        Target {
+            textures,
+            uniforms,
+            bind_group,
+            layout: (frame.width, frame.height, frame.interleaved),
+            uploaded: 0,
+            used: true,
+        }
+    }
+}

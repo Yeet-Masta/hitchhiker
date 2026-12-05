@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = ["crates/app", "crates/ui", "crates/api", "crates/player"]
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.88"
+
+[workspace.dependencies]
+# iced is pinned to the release iced_video_player 0.6 is built against.
+# Bumping iced means bumping (or replacing) the player backend too.
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "web-colors", "x11", "wayland", "tokio", "image", "svg", "advanced"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+thiserror = "2"
+log = "0.4"
+
+hh-api = { path = "crates/api" }
+hh-ui = { path = "crates/ui" }
+hh-player = { path = "crates/player", default-features = false }
+
+[patch.crates-io]
+# wgpu-hal 27.0.4 (what iced 0.14 builds on) with one fix: a swapchain fence
+# that does not signal within a second (the display went to sleep, NVIDIA on
+# Windows) was treated as a device error, which loses the device for good and
+# floods the log with "Error Other when presenting surface". See
+# `pending_acquire` in vendor/wgpu-hal/src/vulkan/mod.rs.
+wgpu-hal = { path = "vendor/wgpu-hal" }
+
+# `cargo build --release` is the build to use and to ship: about 30 MB. The
+# default (debug) build carries full debug information for some 500 crates
+# and comes to around 800 MB.
+[profile.release]
+# Debug symbols are most of what is left to remove from a release binary.
+strip = true
+# Whole-program optimisation across crates; drops code no crate ends up
+# calling. Slower to link, noticeably smaller and a little faster to run.
+lto = "thin"
+codegen-units = 1
+
+[profile.dev.package."*"]
+# Software paths (image decode, text shaping, QuickJS) are painfully slow unoptimised.
+opt-level = 2
