@@ -339,10 +339,11 @@ impl Textures {
                             return Err(format!("could not allocate shared image memory: {e}"));
                         }
                     };
+                    log::debug!("ZCLIFE vulkan creates image {:?} mem {:?} {}x{}", image, memory, plane_width, plane_height);
                     let release = {
                         let raw = raw.clone();
                         move || {
-                            raw.destroy_image(image, None);
+                            log::debug!("ZCLIFE vulkan frees image {:?}", image); raw.destroy_image(image, None);
                             raw.free_memory(memory, None);
                         }
                     };
@@ -696,6 +697,16 @@ mod cuda {
     /// One imported texture plane.
     struct Mapped {
         memory: CuExternalMemory,
+        /// The NT handle the memory was imported by, closed only after the
+        /// import is destroyed (the field is dropped after `release`).
+        /// Closed right after importing, its number could be handed out
+        /// again for a texture of the next pool while this import was still
+        /// alive (a quick change of resolution), and the NVIDIA driver then
+        /// resolved the new import to this old memory: CUDA wrote frames
+        /// where nothing was drawn from, and that texture (always the
+        /// first of the pool) stayed black, a flash every 24 frames.
+        #[cfg(windows)]
+        _handle: super::ShareHandle,
         mipmapped: CuMipmappedArray,
         array: CuArray,
         row_bytes: usize,
@@ -739,6 +750,7 @@ mod cuda {
                 }
                 Ok(())
             })?;
+            log::debug!("ZCLIFE cuda imported pool {} slot0 luma mem {:?}", importer.pool_id, importer.slots.first().map(|s| s[0].memory));
             Ok(importer)
         }
 
@@ -776,7 +788,7 @@ mod cuda {
             unsafe {
                 // A file descriptor becomes CUDA's on a successful import
                 // and stays ours to close otherwise. An NT handle stays ours
-                // either way and is closed once the import is over.
+                // either way and is kept open as long as the import (see `Mapped`).
                 #[cfg(unix)]
                 let (kind, handle, raw_fd) = {
                     let raw_fd = std::os::fd::IntoRawFd::into_raw_fd(shared);
@@ -818,8 +830,6 @@ mod cuda {
                         raw_fd,
                     ));
                 }
-                #[cfg(windows)]
-                drop(shared);
                 imported?;
                 let description = ExternalMemoryMipmappedArrayDesc {
                     offset: 0,
@@ -853,6 +863,8 @@ mod cuda {
                 }
                 Ok(Mapped {
                     memory,
+                    #[cfg(windows)]
+                    _handle: shared,
                     mipmapped,
                     array,
                     row_bytes: (plane.width * plane.channels) as usize,
@@ -918,6 +930,7 @@ mod cuda {
 
     impl Drop for Importer {
         fn drop(&mut self) {
+            log::debug!("ZCLIFE cuda releases pool {}", self.pool_id);
             let slots = std::mem::take(&mut self.slots);
             let _ = self.with_context(|importer| {
                 for slot in &slots {

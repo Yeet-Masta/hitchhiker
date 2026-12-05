@@ -1443,6 +1443,25 @@ impl App {
             Message::Tick => {
                 let events = self.player.tick();
                 self.handle_player_events(events);
+                // TEMP HH_T_QCYCLE="0,2,0": switch to the next stream index every HH_T_QPERIOD ms.
+                {
+                    use std::sync::Mutex;
+                    static QC: Mutex<Option<(std::time::Instant, usize)>> = Mutex::new(None);
+                    if let Ok(list) = std::env::var("HH_T_QCYCLE") {
+                        let period = std::env::var("HH_T_QPERIOD").ok().and_then(|s| s.parse().ok()).unwrap_or(4000);
+                        let list: Vec<usize> = list.split(',').filter_map(|s| s.parse().ok()).collect();
+                        let mut qc = QC.lock().unwrap();
+                        let (at, i) = qc.get_or_insert((std::time::Instant::now(), 0));
+                        if at.elapsed() > std::time::Duration::from_millis(period) && *i < list.len() {
+                            let index = list[*i];
+                            *i += 1;
+                            *at = std::time::Instant::now();
+                            drop(qc);
+                            log::info!("QCYCLE switch to {index}");
+                            return self.update(Message::SelectQuality(index));
+                        }
+                    }
+                }
                 self.skip_segments();
                 self.resume_if_ready();
                 if self.autoplay_next.take().is_some() {

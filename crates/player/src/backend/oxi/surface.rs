@@ -95,7 +95,12 @@ impl shader::Primitive for FramePrimitive {
             return;
         };
         match &frame.gpu {
-            Some(slot) => pipeline.show_shared(queue, self.shared.id, frame, slot, bounds),
+            Some(slot) => {
+                pipeline.show_shared(queue, self.shared.id, frame, slot, bounds);
+                if std::env::var_os("HH_ZC_PROBE").is_some() {
+                    pipeline.probe(device, queue, self.shared.id, slot);
+                }
+            }
             None => pipeline.upload(device, queue, self.shared.id, frame, bounds),
         }
     }
@@ -478,6 +483,53 @@ impl Pipeline {
         }
         target.showing = Some(slot.index);
         queue.write_buffer(&target.uniforms, 0, &uniforms);
+    }
+
+    /// TEMP: reads one middle row of a slot's luma and chroma back through
+    /// Vulkan and logs when they are black.
+    fn probe(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, surface: u64, slot: &zerocopy::Slot) {
+        let Some(target) = self.shared_targets.get(&surface) else { return };
+        if target.textures.pool.id != slot.pool.id { return; }
+        let Some(textures) = target.textures.slots.get(slot.index) else { return };
+        let index = slot.index;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("probe"),
+            size: 512,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("probe") });
+        for (i, (texture, px)) in [(&textures[0], 256u32), (&textures[1], 128u32)].into_iter().enumerate() {
+            let size = texture.size();
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: size.width / 2 - px / 2, y: size.height / 2, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 256 * i as u64, bytes_per_row: Some(256), rows_per_image: None },
+                },
+                wgpu::Extent3d { width: px, height: 1, depth_or_array_layers: 1 },
+            );
+        }
+        queue.submit([encoder.finish()]);
+        let probe = buffer.clone();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            if result.is_err() { return; }
+            let data = probe.slice(..).get_mapped_range();
+            let avg = |b: &[u8]| b.iter().map(|&x| x as u32).sum::<u32>() / b.len() as u32;
+            let (y, c) = (avg(&data[..256]), avg(&data[256..]));
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if y < 20 || n % 240 == 0 {
+                log::debug!("VKPROBE #{n} slot {index} luma avg {y} chroma avg {c}");
+            }
+            drop(data);
+            probe.unmap();
+        });
     }
 
     /// Keeps `frame` until the GPU has finished the work this prepare is
