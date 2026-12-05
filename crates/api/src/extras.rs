@@ -320,7 +320,14 @@ fn playlist_lockup(lockup: &Value) -> Option<crate::PlaylistSummary> {
 pub(crate) fn search_playlists(response: &Value) -> Vec<crate::PlaylistSummary> {
     let mut lockups = Vec::new();
     find_all(response, "lockupViewModel", &mut lockups);
-    lockups.into_iter().filter_map(playlist_lockup).collect()
+    lockups
+        .into_iter()
+        .filter_map(playlist_lockup)
+        // Mixes (`RD…`) are endless radio lists made on the watch page;
+        // their id opens no playlist page ("This playlist type is
+        // unviewable"), so they are left out.
+        .filter(|playlist| !playlist.id.starts_with("RD"))
+        .collect()
 }
 
 #[cfg(test)]

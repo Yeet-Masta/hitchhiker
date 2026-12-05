@@ -531,8 +531,8 @@ impl Client {
 
         let mut page = VideoPage {
             continuation: tree.find_continuation_token(),
-            channels: Vec::new(),
-            videos: Vec::new(),
+            playlists: extras::search_playlists(&raw),
+            ..VideoPage::default()
         };
         for node in tree {
             match node {
@@ -581,6 +581,7 @@ impl Client {
         Ok(VideoPage {
             continuation,
             channels: Vec::new(),
+            playlists: Vec::new(),
             videos: lockups
                 .into_iter()
                 .map(|lockup| {
@@ -693,6 +694,7 @@ impl Client {
             videos: VideoPage {
                 videos: playlist_videos(playlist.videos),
                 channels: Vec::new(),
+                playlists: Vec::new(),
                 continuation: playlist.continuation_token,
             },
         })
@@ -707,6 +709,7 @@ impl Client {
             continuation: more.continuation_token.filter(|_| !videos.is_empty()),
             videos,
             channels: Vec::new(),
+            playlists: Vec::new(),
         })
     }
 
@@ -1466,6 +1469,7 @@ fn channel_videos(
     VideoPage {
         continuation: uploads.continuation_token,
         channels: Vec::new(),
+        playlists: Vec::new(),
         videos: uploads
             .videos
             .into_iter()

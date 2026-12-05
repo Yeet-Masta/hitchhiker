@@ -710,6 +710,24 @@ impl App {
                 for channel in &page.channels {
                     list = list.push(hh_ui::hairline()).push(self.channel_result(channel));
                 }
+                for playlist in &page.playlists {
+                    // A playlist's tile: its count where a video's length goes.
+                    let video = lockup::Video {
+                        title: &playlist.title,
+                        channel: "",
+                        views: None,
+                        published: Some("Playlist"),
+                        duration: playlist.count.as_deref(),
+                        description: None,
+                        thumbnail: playlist.thumbnail_url.as_deref().and_then(|url| self.image(url)),
+                        progress: None,
+                    };
+                    list = list.push(hh_ui::hairline()).push(lockup::tile(
+                        video,
+                        Message::Navigate(Route::Playlist(playlist.id.clone())),
+                        self.search_width() - 2.0 * theme::CARD_PADDING,
+                    ));
+                }
                 for video in &page.videos {
                     list = list.push(hh_ui::hairline()).push(lockup::tile(
                         self.lockup(video),
@@ -786,7 +804,16 @@ impl App {
         if let Some(chat) = self.live_chat() {
             related = related.push(chat);
         }
-        related = related.push(watch::up_next());
+        let up_next = row![watch::up_next(), space().width(Length::Fill)]
+            .push(
+                iced::widget::checkbox(self.settings.autoplay)
+                    .label("Autoplay")
+                    .size(14)
+                    .text_size(12)
+                    .on_toggle(|_| Message::ToggleAutoplay),
+            )
+            .align_y(iced::Center);
+        related = related.push(up_next);
         for video in &page.related {
             related = related.push(lockup::related(
                 self.lockup(video),
@@ -797,7 +824,11 @@ impl App {
         if self.loading_more || page.related_continuation.is_some() {
             related = related.push(self.loading_footer(false));
         }
-        let sidebar = container(hh_ui::card(related)).width(theme::SIDEBAR_WIDTH);
+        let mut sidebar = column![].spacing(theme::GAP);
+        if let Some(queue) = self.queue_panel() {
+            sidebar = sidebar.push(queue);
+        }
+        let sidebar = container(sidebar.push(hh_ui::card(related))).width(theme::SIDEBAR_WIDTH);
 
         self.flush(row![main, sidebar].spacing(theme::GAP))
     }
@@ -1288,12 +1319,12 @@ impl App {
                     );
                     details = details.push(text(shown).size(12).line_height(1.4).color(theme::text_color()));
                 }
-                if let Some(first) = first {
+                if first.is_some() {
                     details = details.push(
                         button(text("Play all").size(11).font(theme::FONT_BOLD))
                             .padding(Padding::from([7, 10]))
                             .style(theme::button_primary)
-                            .on_press(Message::Navigate(Route::Watch(first.id.clone()))),
+                            .on_press(Message::PlayPlaylist(0)),
                     );
                 }
 
@@ -1307,7 +1338,7 @@ impl App {
                         container(lockup::playlist_row(
                             index + 1,
                             self.lockup(video),
-                            Message::Navigate(Route::Watch(video.id.clone())),
+                            Message::PlayPlaylist(index),
                             row_width,
                         ))
                         .height(PLAYLIST_PITCH),
@@ -1693,6 +1724,57 @@ impl App {
     }
 
     /// `.player-width`: the large player when it fits next to the sidebar.
+    /// The playlist being played through: its title, where in it this
+    /// video is, and the videos around it.
+    fn queue_panel(&self) -> Option<Element<'_, Message>> {
+        /// Rows shown: a couple before the current video, the rest after.
+        const BEFORE: usize = 2;
+        const SHOWN: usize = 8;
+        let queue = self.queue.as_ref()?;
+        let total = queue.videos.len();
+        let heading = row![
+            column![
+                text(queue.title.as_str())
+                    .size(14)
+                    .font(theme::FONT_BOLD)
+                    .color(theme::text_strong()),
+                text(format!(
+                    "{} / {}",
+                    queue.index + 1,
+                    queue.count.map_or(total, |count| count as usize).max(total)
+                ))
+                .size(11)
+                .color(theme::text_muted()),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            button(text("\u{2715}").size(13))
+                .padding(Padding::from([2, 6]))
+                .style(theme::button_bare(theme::text_muted()))
+                .on_press(Message::ClearQueue),
+        ]
+        .align_y(iced::Center);
+        let row_width = theme::SIDEBAR_WIDTH - 2.0 * theme::CARD_PADDING;
+        let from = queue.index.saturating_sub(BEFORE);
+        let mut list = column![heading].spacing(6);
+        for (index, video) in queue.videos.iter().enumerate().skip(from).take(SHOWN) {
+            let row = lockup::playlist_row(
+                index + 1,
+                self.lockup(video),
+                Message::QueueJump(index),
+                row_width,
+            );
+            list = list.push(if index == queue.index {
+                container(row)
+                    .style(theme::fill(theme::raised()))
+                    .into()
+            } else {
+                row
+            });
+        }
+        Some(hh_ui::card(list))
+    }
+
     /// Return YouTube Dislike's counts, when switched on and in.
     fn community_votes(&self) -> Option<hh_api::community::Votes> {
         self.watch_state.votes.filter(|_| self.settings.dislikes)

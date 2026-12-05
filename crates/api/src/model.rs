@@ -194,6 +194,8 @@ pub struct VideoPage {
     pub videos: Vec<VideoSummary>,
     /// Channels among search results; empty everywhere else.
     pub channels: Vec<ChannelSummary>,
+    /// Playlists among search results; empty everywhere else.
+    pub playlists: Vec<PlaylistSummary>,
     pub continuation: Option<String>,
 }
 

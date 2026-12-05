@@ -191,6 +191,15 @@ pub enum Message {
     /// Narrow or widen the modern skin's side bar.
     ToggleNav,
     SetNavCollapsed(bool),
+    /// Play the open playlist page's videos from this one on.
+    PlayPlaylist(usize),
+    /// Jump to this video of the queue.
+    QueueJump(usize),
+    /// Stop playing through the playlist.
+    ClearQueue,
+    ToggleAutoplay,
+    /// The queue's playlist ran out of fetched videos; here are more.
+    QueueMoreLoaded(String, Result<VideoPage, ApiError>),
     /// Third-party services: switching them, and what they answered.
     ToggleDislikes,
     ToggleSponsorBlock,
@@ -263,6 +272,20 @@ pub enum SignIn {
     /// Showing the code, waiting for the person to approve it.
     Waiting(SignInCode),
     Failed(String),
+}
+
+/// A playlist being played through, one video after another.
+#[derive(Debug, Clone)]
+pub struct Queue {
+    pub playlist_id: String,
+    pub title: String,
+    pub videos: Vec<VideoSummary>,
+    /// The playlist's further videos, not fetched yet.
+    pub continuation: Option<String>,
+    /// Which of `videos` is playing.
+    pub index: usize,
+    /// The playlist's length as YouTube gives it.
+    pub count: Option<u32>,
 }
 
 /// State that only exists while a watch page is open.
@@ -362,6 +385,10 @@ pub struct App {
     pub channel_playlists: Remote<PlaylistsPage>,
     pub channel_about: Remote<ChannelAbout>,
     pub playlist: Remote<PlaylistPage>,
+    /// The playlist being played through, if one is.
+    pub queue: Option<Queue>,
+    /// Where to go once the current video has ended (the next one).
+    autoplay_next: Option<Route>,
     /// The Subscriptions or History list, whichever route is open.
     pub feed: Remote<Vec<VideoSummary>>,
     /// A further page of the current route's list is on its way.
@@ -457,6 +484,8 @@ impl App {
             channel_playlists: Remote::Idle,
             channel_about: Remote::Idle,
             playlist: Remote::Idle,
+            queue: None,
+            autoplay_next: None,
             feed: Remote::Idle,
             loading_more: false,
             signed_in: false,
@@ -975,12 +1004,14 @@ impl App {
                 }
                 self.loading_more = false;
                 match (result, &mut self.search, more) {
-                    (Ok(page), Remote::Ready(shown), true) => {
+                    (Ok(mut page), Remote::Ready(shown), true) => {
                         let urls = page
                             .videos
                             .iter()
                             .map(VideoSummary::thumbnail_url)
+                            .chain(page.playlists.iter().filter_map(|p| p.thumbnail_url.clone()))
                             .collect();
+                        shown.playlists.append(&mut page.playlists);
                         append_page(&mut shown.videos, &mut shown.continuation, page);
                         self.fetch_images(urls)
                     }
@@ -990,6 +1021,7 @@ impl App {
                             .iter()
                             .map(VideoSummary::thumbnail_url)
                             .chain(page.channels.iter().filter_map(|c| c.avatar_url.clone()))
+                            .chain(page.playlists.iter().filter_map(|p| p.thumbnail_url.clone()))
                             .collect();
                         self.search = Remote::Ready(page);
                         self.fetch_images(urls)
@@ -1140,7 +1172,11 @@ impl App {
                             .map(VideoSummary::thumbnail_url)
                             .collect();
                         self.playlist = Remote::Ready(page);
-                        self.fetch_images(urls)
+                        let fetch = self.fetch_images(urls);
+                        if std::mem::take(&mut self.options.play) {
+                            return Task::batch([fetch, self.update(Message::PlayPlaylist(0))]);
+                        }
+                        fetch
                     }
                     Err(e) => {
                         self.playlist = Remote::Failed(e.to_string());
@@ -1234,6 +1270,9 @@ impl App {
                 self.handle_player_events(events);
                 self.skip_segments();
                 self.resume_if_ready();
+                if self.autoplay_next.take().is_some() {
+                    return self.play_next();
+                }
                 if self.progress_saved.elapsed() >= PROGRESS_SAVE_INTERVAL {
                     self.note_progress();
                     self.progress.save();
@@ -1572,6 +1611,62 @@ impl App {
                 }
                 Task::none()
             }
+            Message::PlayPlaylist(index) => {
+                let Remote::Ready(page) = &self.playlist else {
+                    return Task::none();
+                };
+                let Some(video) = page.videos.videos.get(index) else {
+                    return Task::none();
+                };
+                let route = Route::Watch(video.id.clone());
+                self.queue = Some(Queue {
+                    playlist_id: page.id.clone(),
+                    title: page.title.clone(),
+                    videos: page.videos.videos.clone(),
+                    continuation: page.videos.continuation.clone(),
+                    index,
+                    count: page.count,
+                });
+                self.navigate(route)
+            }
+            Message::QueueJump(index) => {
+                let Some(id) = self
+                    .queue
+                    .as_ref()
+                    .and_then(|queue| queue.videos.get(index))
+                    .map(|video| video.id.clone())
+                else {
+                    return Task::none();
+                };
+                self.navigate(Route::Watch(id))
+            }
+            Message::ClearQueue => {
+                self.queue = None;
+                Task::none()
+            }
+            Message::ToggleAutoplay => {
+                self.settings.autoplay = !self.settings.autoplay;
+                self.settings.save();
+                Task::none()
+            }
+            Message::QueueMoreLoaded(playlist_id, result) => {
+                let Some(queue) = self.queue.as_mut().filter(|q| q.playlist_id == playlist_id)
+                else {
+                    return Task::none();
+                };
+                match result {
+                    Ok(more) => {
+                        queue.continuation = more.continuation.clone();
+                        queue.videos.extend(more.videos);
+                        // Called because the last fetched video had ended.
+                        self.play_next()
+                    }
+                    Err(e) => {
+                        log::warn!("could not load more of the queue: {e}");
+                        Task::none()
+                    }
+                }
+            }
             Message::SetNavCollapsed(collapsed) => {
                 hh_ui::theme::set_nav_collapsed(collapsed);
                 self.settings.nav_collapsed = collapsed;
@@ -1754,7 +1849,50 @@ impl App {
 
     /// Opens `route` as a new page: the current one goes onto the back
     /// history and the forward history is dropped.
+    /// After a video ends: the queue's next video, fetching more of the
+    /// playlist first if it is needed, or with autoplay on the first related
+    /// video. Nothing when neither applies.
+    fn play_next(&mut self) -> Task<Message> {
+        if let Some(queue) = &self.queue {
+            if let Some(next) = queue.videos.get(queue.index + 1) {
+                return self.navigate(Route::Watch(next.id.clone()));
+            }
+            if let (Some(token), Remote::Ready(client)) = (queue.continuation.clone(), &self.client) {
+                let (client, playlist_id) = (client.clone(), queue.playlist_id.clone());
+                return Task::perform(
+                    async move {
+                        let result = client.more_playlist(&token).await;
+                        (playlist_id, result)
+                    },
+                    |(id, result)| Message::QueueMoreLoaded(id, result),
+                );
+            }
+            // The end of the playlist.
+            return Task::none();
+        }
+        if !self.settings.autoplay {
+            return Task::none();
+        }
+        let next = match &self.watch {
+            Remote::Ready(page) => page.related.first().map(|video| video.id.clone()),
+            _ => None,
+        };
+        match next {
+            Some(id) => self.navigate(Route::Watch(id)),
+            None => Task::none(),
+        }
+    }
+
     fn navigate(&mut self, route: Route) -> Task<Message> {
+        // A video of the queue moves it along; any other video ends it.
+        if let Route::Watch(id) = &route {
+            if let Some(queue) = &mut self.queue {
+                match queue.videos.iter().position(|video| video.id == *id) {
+                    Some(index) => queue.index = index,
+                    None => self.queue = None,
+                }
+            }
+        }
         if route != self.route {
             self.back.push((self.route.clone(), self.scroll_y));
             if self.back.len() > HISTORY_LIMIT {
@@ -2455,12 +2593,13 @@ impl App {
                     log::info!("first picture after {:.1?}", self.opened.elapsed());
                 }
                 PlayerEvent::Error(error) => self.stream_failed(error),
-                // TODO(autoplay): start the first related video here.
                 PlayerEvent::EndOfStream => {
                     if let (Route::Watch(id), Some(duration)) = (&self.route, self.player.duration())
                     {
                         self.progress.record(id, duration, duration);
                         self.progress.save();
+                        // The tick that delivered this goes on to the next.
+                        self.autoplay_next = Some(self.route.clone());
                     }
                 }
                 PlayerEvent::StateChanged(_) => {}

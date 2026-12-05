@@ -65,6 +65,8 @@ pub struct Options {
     pub fullscreen: bool,
     pub menu: Option<crate::app::PlayerMenu>,
     pub replies: bool,
+    /// `--play`: with `--playlist`, play it through from its first video.
+    pub play: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +95,7 @@ impl Options {
             fullscreen: false,
             menu: None,
             replies: false,
+            play: false,
         };
         let mut after = Duration::from_secs(8);
         let mut path = None;
@@ -148,6 +151,7 @@ impl Options {
                 "--recommended" => options.start = Route::Recommended,
                 "--sign-in" => options.start = Route::SignIn,
                 "--replies" => options.replies = true,
+                "--play" => options.play = true,
                 "--captions" => options.captions = true,
                 "--fullscreen" => options.fullscreen = true,
                 "--dark" => options.dark = Some(true),

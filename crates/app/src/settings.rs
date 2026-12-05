@@ -30,6 +30,9 @@ pub struct Settings {
     /// SponsorBlock categories to skip, by the API's names.
     pub sponsorblock_categories: Vec<String>,
     pub dearrow: bool,
+    /// Whether the first related video starts when one ends (outside a
+    /// playlist, which always goes on to its next video).
+    pub autoplay: bool,
 }
 
 /// What SponsorBlock skips until the user picks: the three categories that
@@ -80,6 +83,7 @@ impl Settings {
                 ("dislikes", value) => settings.dislikes = value == "true",
                 ("sponsorblock", value) => settings.sponsorblock = value == "true",
                 ("dearrow", value) => settings.dearrow = value == "true",
+                ("autoplay", value) => settings.autoplay = value == "true",
                 ("sponsorblock_categories", value) => {
                     settings.sponsorblock_categories = value
                         .split(',')
@@ -119,11 +123,12 @@ impl Settings {
             text.push_str("nav_collapsed=true\n");
         }
         text.push_str(&format!(
-            "dislikes={}\nsponsorblock={}\nsponsorblock_categories={}\ndearrow={}\n",
+            "dislikes={}\nsponsorblock={}\nsponsorblock_categories={}\ndearrow={}\nautoplay={}\n",
             self.dislikes,
             self.sponsorblock,
             self.sponsorblock_categories.join(","),
-            self.dearrow
+            self.dearrow,
+            self.autoplay
         ));
         if let Some(scale) = self.scale {
             text.push_str(&format!("scale={scale}\n"));
@@ -240,6 +245,7 @@ mod tests {
                 sponsorblock: true,
                 sponsorblock_categories: vec!["sponsor".to_owned(), "intro".to_owned()],
                 dearrow: true,
+                autoplay: true,
             },
         ] {
             assert_eq!(Settings::parse(&settings.to_text()), settings);
