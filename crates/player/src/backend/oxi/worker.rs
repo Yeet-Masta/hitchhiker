@@ -123,6 +123,11 @@ struct Worker<'a> {
     audio: bool,
     last_video_pts: i64,
     next_audio_pts: i64,
+    /// After a seek, the first video frame decoded (the keyframe before the
+    /// target) is still to be shown as a preview.
+    preview_due: bool,
+    /// The frame being queued is that preview.
+    as_preview: bool,
 }
 
 enum Flow {
@@ -267,6 +272,8 @@ impl<'a> Worker<'a> {
             audio,
             last_video_pts: 0,
             next_audio_pts: 0,
+            preview_due: false,
+            as_preview: false,
         };
         // A seek may have been requested while the input was still opening.
         worker.publish_serial();
@@ -282,12 +289,14 @@ impl<'a> Worker<'a> {
         let mut importer: Option<zerocopy::Importer> = None;
         let mut audio_converter = AudioConverter::new(shared.sample_rate, shared.channels);
         let mut at_end = false;
+        // When the last seek was asked for, until its frame is decoded.
+        let mut seek_started: Option<std::time::Instant> = None;
 
         loop {
             if shared.interrupted() {
                 return Ok(());
             }
-            let command = match worker.pending.take() {
+            let mut command = match worker.pending.take() {
                 Some(command) => Some(command),
                 // Nothing to decode: sleep until there is something to do.
                 None if at_end => match worker.commands.recv_timeout(Duration::from_millis(50)) {
@@ -301,6 +310,13 @@ impl<'a> Worker<'a> {
                     Err(TryRecvError::Disconnected) => return Ok(()),
                 },
             };
+            // Seeks queued behind this one (a held arrow key, a dragged
+            // seek bar) replace it: only the last position matters.
+            if command.is_some() {
+                while let Ok(newer) = worker.commands.try_recv() {
+                    command = Some(newer);
+                }
+            }
             if let Some(Command::Seek {
                 position_us,
                 serial,
@@ -309,12 +325,14 @@ impl<'a> Worker<'a> {
                 // The new serial is adopted either way: the backend already
                 // dropped everything queued under the old one.
                 worker.serial = serial;
+                seek_started = Some(std::time::Instant::now());
                 match decoder.seek(position_us) {
                     Ok(_) => {
                         audio_converter.reset();
                         worker.skip_until_us = position_us - SEEK_TOLERANCE_US;
                         worker.last_video_pts = position_us;
                         worker.next_audio_pts = position_us;
+                        worker.preview_due = true;
                         at_end = false;
                     }
                     // An input that cannot seek keeps playing from where it
@@ -337,7 +355,24 @@ impl<'a> Worker<'a> {
                 Some(Frame::Video(mut frame)) => {
                     let pts = frame.timestamp_us().unwrap_or(worker.last_video_pts);
                     worker.last_video_pts = pts;
-                    if pts < worker.skip_until_us {
+                    // Decoding from the keyframe up to the target takes a
+                    // while at 4K (seconds of video to fetch and decode);
+                    // the keyframe goes up meanwhile.
+                    let preview = pts < worker.skip_until_us
+                        && std::mem::take(&mut worker.preview_due);
+                    if pts >= worker.skip_until_us {
+                        worker.preview_due = false;
+                    }
+                    worker.as_preview = preview;
+                    if let Some(started) = seek_started.filter(|_| preview) {
+                        log::debug!("seek: keyframe shown after {:.1?}", started.elapsed());
+                    }
+                    if pts >= worker.skip_until_us {
+                        if let Some(started) = seek_started.take() {
+                            log::debug!("seek: target frame after {:.1?}", started.elapsed());
+                        }
+                    }
+                    if pts < worker.skip_until_us && !preview {
                         Flow::Continue
                     } else {
                         let source = frame.format();
@@ -486,6 +521,7 @@ impl<'a> Worker<'a> {
             interleaved,
             gpu: None,
             matrix,
+            preview: std::mem::take(&mut self.as_preview),
         };
         let (shared, commands, pending) = (self.shared, self.commands, &mut self.pending);
         let push = shared.push_video(frame, || Self::should_abort(shared, commands, pending));
@@ -586,6 +622,7 @@ impl<'a> Worker<'a> {
             interleaved: true,
             gpu: Some(slot),
             matrix: color_matrix(frame.color_space(), frame.color_range(), height),
+            preview: std::mem::take(&mut self.as_preview),
         };
         let (shared, commands, pending) = (self.shared, self.commands, &mut self.pending);
         let push = shared.push_video(frame, || Self::should_abort(shared, commands, pending));

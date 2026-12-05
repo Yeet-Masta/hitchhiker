@@ -41,6 +41,10 @@ pub(super) struct VideoFrame {
     /// (see `zerocopy`); `planes` is then empty.
     pub gpu: Option<super::zerocopy::Slot>,
     pub matrix: ColorMatrix,
+    /// The keyframe a seek landed on, before the frame asked for: shown at
+    /// once so the picture moves right away, but not a reason to start the
+    /// clock (see `video_ready`).
+    pub preview: bool,
 }
 
 impl VideoFrame {
@@ -281,8 +285,8 @@ impl Shared {
             return true;
         }
         let queue = lock(&self.video);
-        queue.frames.iter().any(|f| f.serial == serial)
-            || queue.current.as_ref().is_some_and(|f| f.serial == serial)
+        let counts = |f: &Arc<VideoFrame>| f.serial == serial && !f.preview;
+        queue.frames.iter().any(counts) || queue.current.as_ref().is_some_and(counts)
     }
 
     /// True when every stream was decoded to its end and played out.

@@ -29,6 +29,8 @@ Works today:
 - Playback from 144p to 2160p with seeking, volume and mute; the quality
   button in the control bar opens a menu of the resolutions (starts at 720p).
   Clicking the picture pauses and resumes; a double click goes fullscreen.
+  A seek shows the nearest keyframe at once (about 0.2 s at 2160p60), then
+  the exact frame; a new seek cuts short a segment download in progress.
   Playback speed from 0.25x to 2x without changing pitch; hovering the seek
   bar shows a preview frame; the volume is kept between runs
 - Resume where you left off: each video picks up where it was stopped, and

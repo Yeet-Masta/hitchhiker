@@ -98,6 +98,10 @@ pub struct FfmpegDecoder {
 
     open_options: DecoderOptions,
 
+    /// Set by `seek` while it waits for the reader thread: makes FFmpeg give
+    /// up the network read in progress instead of finishing it first.
+    seek_abort: Arc<std::sync::atomic::AtomicBool>,
+
     stream_state: Vec<StreamInfo>
 }
 
@@ -126,7 +130,12 @@ impl DecoderInterface for FfmpegDecoder {
             .min_by_key(|x| !matches!(x.info.stream_type, StreamType::Video))
             .map(|x| x.info.index);
         {
+            // A read under way (waiting for a segment, say) holds the
+            // context; abort it rather than wait. The reader records the
+            // abort as the end of input, which the queue reset below undoes.
+            self.seek_abort.store(true, std::sync::atomic::Ordering::Relaxed);
             let mut context = self.context.lock();
+            self.seek_abort.store(false, std::sync::atomic::Ordering::Relaxed);
             if let Some(reader) = &self.reader {
                 let mut queue = reader.queue.lock();
                 queue.packets.clear();
@@ -458,6 +467,7 @@ impl FfmpegDecoder {
         // Options meant for this crate rather than for FFmpeg's demuxer.
         const OWN_OPTIONS: &[&str] = &["filename", "threads", "hwaccel_device"];
 
+        let seek_abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut options_avdict = Dictionary::new();
         for (k, v) in &options.custom_options {
             if !OWN_OPTIONS.contains(&k.as_str()) { options_avdict.set(k, v); }
@@ -469,15 +479,18 @@ impl FfmpegDecoder {
                     options_avdict.set("fd", &s[3..]);
                     s = std::borrow::Cow::Borrowed("fd:");
                 }
-                match options.interrupt.clone() {
-                    // Lets the caller abort blocking network I/O (open, read, seek).
-                    Some(flag) => format::input_with_interrupt_and_dictionary(
-                        std::path::Path::new(s.as_ref()),
-                        move || flag.load(std::sync::atomic::Ordering::Relaxed),
-                        options_avdict
-                    )?,
-                    None => format::input_with_dictionary(s.as_ref(), options_avdict)?
-                }
+                // Lets the caller abort blocking network I/O (open, read,
+                // seek), and a seek abort a read in progress.
+                let flag = options.interrupt.clone();
+                let seek_abort = seek_abort.clone();
+                format::input_with_interrupt_and_dictionary(
+                    std::path::Path::new(s.as_ref()),
+                    move || {
+                        seek_abort.load(std::sync::atomic::Ordering::Relaxed)
+                            || flag.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+                    },
+                    options_avdict
+                )?
             },
             IoType::Bytes(m)                           => { input_from_stream(StreamIo::from_read_seek(Cursor::new(m))?, filename, Some(options_avdict))? },
             IoType::ReadStream          { stream, .. } => { input_from_stream(StreamIo::from_read(stream)?,              filename, Some(options_avdict))? },
@@ -575,6 +588,7 @@ impl FfmpegDecoder {
             drain_index: 0,
             read_errors: 0,
             open_options: options,
+            seek_abort,
 
             stream_state
         })
