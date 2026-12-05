@@ -3,7 +3,13 @@
 //!
 //! `HH_LOG=debug|info|warn|error|off` selects the level (default: `warn`).
 
+use std::sync::LazyLock;
+use std::time::Instant;
+
 use log::{Level, LevelFilter, Log, Metadata, Record};
+
+/// When logging started; each line says how long after, for timing.
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 struct Stderr;
 
@@ -27,7 +33,8 @@ impl Log for Stderr {
         }
         if self.enabled(record.metadata()) {
             eprintln!(
-                "[{:<5} {}] {}",
+                "[{:>8.3} {:<5} {}] {}",
+                START.elapsed().as_secs_f64(),
                 record.level(),
                 record.target(),
                 record.args()
@@ -46,6 +53,7 @@ pub fn init() {
         Ok("debug") => LevelFilter::Debug,
         _ => LevelFilter::Warn,
     };
+    LazyLock::force(&START);
     if log::set_logger(&Stderr).is_ok() {
         log::set_max_level(level);
     }

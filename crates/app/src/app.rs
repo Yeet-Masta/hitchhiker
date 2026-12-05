@@ -37,6 +37,12 @@ const JUMP_STEP: f64 = 10.0;
 const PROGRESS_SAVE_INTERVAL: Duration = Duration::from_secs(10);
 /// Pages kept in the back history.
 const HISTORY_LIMIT: usize = 100;
+/// How long the pointer rests on a video before its streams are fetched
+/// ahead, how long those stay usable (YouTube's URLs last hours), and how
+/// many videos' streams are kept.
+const PREFETCH_AFTER: Duration = Duration::from_millis(250);
+const PREFETCH_FRESH: Duration = Duration::from_secs(30 * 60);
+const PREFETCH_KEPT: usize = 24;
 const VOLUME_STEP: f64 = 0.05;
 /// How long the fullscreen controls stay after the mouse last moved.
 const CONTROLS_LINGER: Duration = Duration::from_secs(3);
@@ -209,6 +215,12 @@ pub enum Message {
     SegmentsLoaded(String, Result<Vec<hh_api::community::Segment>, ApiError>),
     DeArrowLoaded(String, Result<Option<String>, ApiError>),
     AccountLoaded(Result<hh_api::Account, ApiError>),
+    /// The pointer entered or left a video's lockup.
+    VideoHovered(String),
+    VideoUnhovered(String),
+    /// A video stayed under the pointer long enough to fetch ahead.
+    PrefetchDue(String),
+    Prefetched(String, Result<Vec<StreamOption>, ApiError>),
     AccountPhotoLoaded(Result<Vec<u8>, ApiError>),
     VideoStateLoaded(String, Result<hh_api::VideoState, ApiError>),
     RatePressed(hh_api::Rating),
@@ -412,6 +424,12 @@ pub struct App {
     pub subscribed: HashSet<String>,
     /// A line under the Subscribe button: a prompt to sign in, or an error.
     pub account_notice: Option<String>,
+    /// The video whose lockup is under the pointer.
+    hovered: Option<String>,
+    /// Streams fetched ahead for videos the pointer rested on, by video,
+    /// with when they arrived; and the fetches under way.
+    prefetched: HashMap<String, (Instant, Vec<StreamOption>)>,
+    prefetching: HashSet<String>,
     /// Who is signed in, and their picture, once YouTube said.
     pub account: Option<hh_api::Account>,
     pub account_photo: Option<image::Handle>,
@@ -507,6 +525,9 @@ impl App {
             account_notice: None,
             account: None,
             account_photo: None,
+            hovered: None,
+            prefetched: HashMap::new(),
+            prefetching: HashSet::new(),
             watch: Remote::Idle,
             watch_state: WatchState::default(),
             images: HashMap::new(),
@@ -515,7 +536,7 @@ impl App {
             started: Instant::now(),
             screenshot_requested: false,
         };
-        (app, Task::perform(Client::connect(), Message::Connected))
+        (app, Task::perform(crate::early::connect(), Message::Connected))
     }
 
     pub fn title(&self) -> String {
@@ -702,6 +723,62 @@ impl App {
                         self.subscribed.insert(channel);
                     }
                     self.account_notice = Some(format!("That did not work: {e}"));
+                }
+                Task::none()
+            }
+            Message::VideoHovered(id) => {
+                if self.prefetch_ready(&id).is_some() || self.prefetching.contains(&id) {
+                    self.hovered = Some(id);
+                    return Task::none();
+                }
+                self.hovered = Some(id.clone());
+                // Passing over thumbnails on the way elsewhere fetches nothing.
+                Task::perform(tokio::time::sleep(PREFETCH_AFTER), move |()| {
+                    Message::PrefetchDue(id)
+                })
+            }
+            Message::VideoUnhovered(id) => {
+                if self.hovered.as_ref() == Some(&id) {
+                    self.hovered = None;
+                }
+                Task::none()
+            }
+            Message::PrefetchDue(id) => {
+                let Remote::Ready(client) = &self.client else {
+                    return Task::none();
+                };
+                if self.hovered.as_ref() != Some(&id)
+                    || self.prefetch_ready(&id).is_some()
+                    || !self.prefetching.insert(id.clone())
+                {
+                    return Task::none();
+                }
+                let client = client.clone();
+                Task::perform(
+                    async move {
+                        let result = client.streams(&id).await;
+                        (id, result)
+                    },
+                    |(id, result)| Message::Prefetched(id, result),
+                )
+            }
+            Message::Prefetched(id, result) => {
+                self.prefetching.remove(&id);
+                match result {
+                    Ok(streams) => {
+                        if self.prefetched.len() >= PREFETCH_KEPT {
+                            let oldest = self
+                                .prefetched
+                                .iter()
+                                .min_by_key(|(_, (at, _))| *at)
+                                .map(|(id, _)| id.clone());
+                            if let Some(oldest) = oldest {
+                                self.prefetched.remove(&oldest);
+                            }
+                        }
+                        self.prefetched.insert(id, (Instant::now(), streams));
+                    }
+                    Err(e) => log::debug!("fetching streams ahead for {id} failed: {e}"),
                 }
                 Task::none()
             }
@@ -2504,7 +2581,19 @@ impl App {
                 } else {
                     Task::none()
                 };
-                let streams = if self.watch_state.streams.is_empty() {
+                let prefetched = if self.watch_state.streams.is_empty() {
+                    let id = id.clone();
+                    self.take_prefetched(&id)
+                } else {
+                    None
+                };
+                let Route::Watch(id) = &self.route else {
+                    return Task::none();
+                };
+                let streams = if let Some(streams) = prefetched {
+                    self.watch_state.player_error = None;
+                    Task::done(Message::StreamsLoaded(id.clone(), Ok(streams)))
+                } else if self.watch_state.streams.is_empty() {
                     self.watch_state.player_error = None;
                     let id = id.clone();
                     Task::perform(
@@ -2520,6 +2609,21 @@ impl App {
                 Task::batch([streams, page, storyboard, self.load_community()])
             }
         }
+    }
+
+    /// Streams fetched ahead for `id` that are still fresh.
+    fn prefetch_ready(&self, id: &str) -> Option<&Vec<StreamOption>> {
+        self.prefetched
+            .get(id)
+            .filter(|(at, _)| at.elapsed() < PREFETCH_FRESH)
+            .map(|(_, streams)| streams)
+    }
+
+    /// Takes the streams fetched ahead for `id`, if they are still fresh.
+    fn take_prefetched(&mut self, id: &str) -> Option<Vec<StreamOption>> {
+        let fresh = self.prefetch_ready(id).is_some();
+        let (_, streams) = self.prefetched.remove(id)?;
+        fresh.then_some(streams)
     }
 
     /// Fetches who is signed in, for the masthead.

@@ -366,17 +366,17 @@ impl Pipeline {
     /// Creates the textures the decode thread asked for, if it did.
     fn provide_shared_textures(&mut self, device: &wgpu::Device, shared: &Arc<Shared>) {
         let mut link = shared.gpu();
-        let Some((width, height)) = link.wanted.filter(|_| !link.failed) else {
+        let Some((width, height, interop)) = link.wanted.filter(|_| !link.failed) else {
             return;
         };
         if link
             .pool
             .as_ref()
-            .is_some_and(|pool| (pool.width, pool.height) == (width, height))
+            .is_some_and(|pool| (pool.width, pool.height, pool.interop) == (width, height, interop))
         {
             return;
         }
-        let textures = match zerocopy::Textures::create(device, width, height) {
+        let textures = match zerocopy::Textures::create(device, width, height, interop) {
             Ok(textures) => textures,
             Err(error) => {
                 log::info!("showing frames without copying is not possible: {error}");

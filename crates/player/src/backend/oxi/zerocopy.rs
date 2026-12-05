@@ -15,9 +15,15 @@
 //!                                           frame queued with a `Slot`
 //! ```
 //!
-//! Needs an NVIDIA GPU and a Vulkan renderer, on Linux or Windows. The two
-//! differ only in how memory is named when it changes hands: a file
+//! With NVIDIA (CUDA) this needs a Vulkan renderer, on Linux or Windows. The
+//! two differ only in how memory is named when it changes hands: a file
 //! descriptor on Linux, an NT handle on Windows (see [`ShareHandle`]).
+//!
+//! With VA-API (Intel, AMD; Linux only) the same arrangement holds with a
+//! dma-buf in between: the renderer makes linear textures, both planes of a
+//! slot in one allocation, and exports that; the decode thread wraps it in a
+//! VA surface and has the video processor (VPP) copy each decoded frame in.
+//!
 //! Anything else, and any failure along the way, leaves playback on the
 //! copying path.
 
@@ -47,7 +53,14 @@ pub(super) type ShareHandle = std::os::windows::io::OwnedHandle;
 #[cfg(not(any(unix, windows)))]
 pub(super) type ShareHandle = ();
 
-/// The memory of one plane's texture, as the other side needs to see it.
+/// Which decoder API writes into a pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Interop {
+    Cuda,
+    Vaapi,
+}
+
+/// The memory of one plane's texture, as CUDA needs to see it.
 pub(super) struct Plane {
     /// Taken by whoever imports it.
     handle: Mutex<Option<ShareHandle>>,
@@ -60,14 +73,33 @@ pub(super) struct Plane {
     channels: u32,
 }
 
+/// One slot's memory as a dma-buf: luma, then chroma further in.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) struct Dmabuf {
+    /// Taken by whoever imports it.
+    handle: Mutex<Option<ShareHandle>>,
+    size: u64,
+    /// Where each plane starts in the buffer, and its bytes per row.
+    offsets: [u64; 2],
+    pitches: [u64; 2],
+}
+
+/// Per slot, the memory behind its textures.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum Memory {
+    /// Luma, then chroma.
+    Cuda(Vec<[Plane; 2]>),
+    Dmabuf(Vec<Dmabuf>),
+}
+
 /// The decode thread's view of a set of textures: which slots are free and
 /// how to reach their memory. The textures themselves stay with the renderer.
 pub(super) struct Pool {
     pub id: u64,
     pub width: u32,
     pub height: u32,
-    /// Per slot: luma, then chroma.
-    planes: Vec<[Plane; 2]>,
+    pub interop: Interop,
+    memory: Memory,
     free: Mutex<VecDeque<usize>>,
 }
 
@@ -103,8 +135,8 @@ impl Pool {
 /// What the renderer and the decode thread tell each other.
 #[derive(Default)]
 pub(super) struct Link {
-    /// Frame size the decoder would like a pool for.
-    pub wanted: Option<(u32, u32)>,
+    /// Frame size the decoder would like a pool for, and who fills it.
+    pub wanted: Option<(u32, u32, Interop)>,
     pub pool: Option<Arc<Pool>>,
     /// Set by whichever side found zero-copy impossible; ends the attempts.
     pub failed: bool,
@@ -131,12 +163,37 @@ pub(super) struct Textures {
     pub slots: Vec<[iced::wgpu::Texture; 2]>,
 }
 
-#[cfg(any(target_os = "linux", windows))]
 impl Textures {
     /// Creates textures for `width` x `height` NV12 frames whose memory can
-    /// be shared with CUDA. Fails when the renderer is not Vulkan or the
-    /// driver cannot export image memory.
-    pub fn create(device: &iced::wgpu::Device, width: u32, height: u32) -> Result<Self, String> {
+    /// be shared with the decoder's API. Fails when the renderer is not
+    /// Vulkan or the driver cannot export image memory.
+    pub fn create(
+        device: &iced::wgpu::Device,
+        width: u32,
+        height: u32,
+        interop: Interop,
+    ) -> Result<Self, String> {
+        match interop {
+            #[cfg(any(target_os = "linux", windows))]
+            Interop::Cuda => Self::create_for_cuda(device, width, height),
+            #[cfg(target_os = "linux")]
+            Interop::Vaapi => dmabuf::create(device, width, height),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = (device, width, height);
+                Err(format!("zero-copy display with {interop:?} is not implemented here"))
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+impl Textures {
+    fn create_for_cuda(
+        device: &iced::wgpu::Device,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
         use ash::vk;
         use iced::wgpu;
 
@@ -384,7 +441,8 @@ impl Textures {
                     id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
                     width,
                     height,
-                    planes,
+                    interop: Interop::Cuda,
+                    memory: Memory::Cuda(planes),
                     free: Mutex::new((0..SLOTS).collect()),
                 }),
                 slots,
@@ -393,38 +451,79 @@ impl Textures {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
-impl Textures {
-    pub fn create(_: &iced::wgpu::Device, _: u32, _: u32) -> Result<Self, String> {
-        Err("zero-copy display is only implemented for Linux and Windows".to_owned())
-    }
-}
-
 // --------------------------------------------------------------- decoder
 
 /// One plane of a decoded frame in CUDA memory.
-pub(super) struct Source {
+pub(super) struct CudaPlane {
     /// `CUdeviceptr` of the first byte.
     pub address: u64,
     pub row_bytes: usize,
 }
 
-#[cfg(any(target_os = "linux", windows))]
-pub(super) use cuda::Importer;
+/// A decoded frame still in GPU memory.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) enum Source {
+    /// Luma, then chroma.
+    Cuda([CudaPlane; 2]),
+    /// A `VASurfaceID`, both planes in one.
+    Vaapi(u32),
+}
 
-#[cfg(not(any(target_os = "linux", windows)))]
-pub(super) struct Importer;
+impl Source {
+    pub fn interop(&self) -> Interop {
+        match self {
+            Source::Cuda(_) => Interop::Cuda,
+            Source::Vaapi(_) => Interop::Vaapi,
+        }
+    }
+}
 
-#[cfg(not(any(target_os = "linux", windows)))]
+/// A pool's textures as the decoder's API sees them. Stays on the thread
+/// that created it (the decode thread).
+pub(super) enum Importer {
+    #[cfg(any(target_os = "linux", windows))]
+    Cuda(cuda::Importer),
+    #[cfg(target_os = "linux")]
+    Vaapi(vaapi::Importer),
+}
+
 impl Importer {
-    pub fn new(_: &Arc<Pool>, _: *mut std::ffi::c_void) -> Result<Self, String> {
-        Err("zero-copy display is only implemented for Linux and Windows".to_owned())
+    /// Imports every texture of `pool` into `context`: the decoder's
+    /// `CUcontext`, or its `VADisplay`.
+    pub fn new(pool: &Arc<Pool>, context: *mut std::ffi::c_void) -> Result<Self, String> {
+        match pool.interop {
+            #[cfg(any(target_os = "linux", windows))]
+            Interop::Cuda => cuda::Importer::new(pool, context).map(Importer::Cuda),
+            #[cfg(target_os = "linux")]
+            Interop::Vaapi => vaapi::Importer::new(pool, context).map(Importer::Vaapi),
+            #[allow(unreachable_patterns)]
+            interop => {
+                let _ = context;
+                Err(format!("zero-copy display with {interop:?} is not implemented here"))
+            }
+        }
     }
+
     pub fn pool_id(&self) -> u64 {
-        0
+        match *self {
+            #[cfg(any(target_os = "linux", windows))]
+            Importer::Cuda(ref importer) => importer.pool_id(),
+            #[cfg(target_os = "linux")]
+            Importer::Vaapi(ref importer) => importer.pool_id(),
+        }
     }
-    pub fn copy(&mut self, _: usize, _: [Source; 2]) -> Result<(), String> {
-        Err("zero-copy display is only implemented for Linux and Windows".to_owned())
+
+    /// Copies a decoded frame into slot `index`. Returns when the copy is
+    /// complete, so the textures can be drawn from.
+    pub fn copy(&mut self, index: usize, source: Source) -> Result<(), String> {
+        match (self, source) {
+            #[cfg(any(target_os = "linux", windows))]
+            (Importer::Cuda(importer), Source::Cuda(planes)) => importer.copy(index, planes),
+            #[cfg(target_os = "linux")]
+            (Importer::Vaapi(importer), Source::Vaapi(surface)) => importer.copy(index, surface),
+            #[allow(unreachable_patterns)]
+            _ => Err("the frame is not from the pool's decoder API".to_owned()),
+        }
     }
 }
 
@@ -443,7 +542,7 @@ mod cuda {
     #[cfg(windows)]
     const LIBRARY: &str = "nvcuda.dll";
 
-    use super::{Pool, Source};
+    use super::{CudaPlane, Memory, Pool};
 
     type CuResult = c_int;
     type CuContext = *mut c_void;
@@ -615,16 +714,19 @@ mod cuda {
     impl Importer {
         /// Imports every texture of `pool` into the decoder's CUDA `context`.
         pub fn new(pool: &Arc<Pool>, context: *mut c_void) -> Result<Self, String> {
+            let Memory::Cuda(pool_planes) = &pool.memory else {
+                return Err("the pool is not for CUDA".to_owned());
+            };
             let api = Api::load()?;
             let mut importer = Self {
                 api,
                 context,
                 pool_id: pool.id,
-                slots: Vec::with_capacity(pool.planes.len()),
+                slots: Vec::with_capacity(pool_planes.len()),
             };
             // On failure `importer` is dropped, which releases what it holds.
             importer.with_context(|importer| {
-                for planes in &pool.planes {
+                for planes in pool_planes {
                     let luma = importer.import(&planes[0])?;
                     let chroma = match importer.import(&planes[1]) {
                         Ok(chroma) => chroma,
@@ -770,7 +872,7 @@ mod cuda {
 
         /// Copies a decoded frame's two planes into slot `index`. Returns
         /// when the copy is complete, so the textures can be drawn from.
-        pub fn copy(&mut self, index: usize, planes: [Source; 2]) -> Result<(), String> {
+        pub fn copy(&mut self, index: usize, planes: [CudaPlane; 2]) -> Result<(), String> {
             self.with_context(|importer| {
                 let slot = importer.slots.get(index).ok_or("no such texture slot")?;
                 for (source, target) in planes.iter().zip(slot) {
@@ -825,6 +927,685 @@ mod cuda {
                 }
                 Ok(())
             });
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod dmabuf {
+    //! The renderer's half for VA-API: linear textures whose memory leaves
+    //! as one dma-buf per slot.
+
+    use std::sync::{Arc, Mutex};
+
+    use ash::vk;
+    use iced::wgpu;
+
+    use super::{Dmabuf, Interop, Memory, Pool, Textures, NEXT_POOL_ID, SLOTS};
+
+    /// A slot's allocation, freed once both of its images are gone.
+    struct Allocation {
+        device: ash::Device,
+        memory: vk::DeviceMemory,
+    }
+
+    impl Drop for Allocation {
+        fn drop(&mut self) {
+            // SAFETY: the images bound to it hold the last references, and
+            // are destroyed before they let go.
+            unsafe { self.device.free_memory(self.memory, None) }
+        }
+    }
+
+    pub(super) fn create(device: &wgpu::Device, width: u32, height: u32) -> Result<Textures, String> {
+        let handle_type = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        // Chroma is half size in both directions, rounded up.
+        let planes = [
+            (width, height, vk::Format::R8_UNORM, wgpu::TextureFormat::R8Unorm),
+            (
+                width.div_ceil(2),
+                height.div_ceil(2),
+                vk::Format::R8G8_UNORM,
+                wgpu::TextureFormat::Rg8Unorm,
+            ),
+        ];
+
+        // SAFETY: as in `Textures::create_for_cuda`: wgpu's handles are used
+        // while `hal` is alive, and every object made here goes to wgpu with
+        // a callback that destroys it.
+        unsafe {
+            let hal = device
+                .as_hal::<wgpu::hal::api::Vulkan>()
+                .ok_or("the renderer is not running on Vulkan")?;
+            let extensions = hal.enabled_device_extensions();
+            if !extensions.contains(&ash::khr::external_memory_fd::NAME)
+                || !extensions.contains(&ash::ext::external_memory_dma_buf::NAME)
+            {
+                return Err("the Vulkan driver cannot export dma-bufs".to_owned());
+            }
+            let raw = hal.raw_device().clone();
+            let instance = hal.shared_instance().raw_instance();
+            let physical = hal.raw_physical_device();
+            let export = ash::khr::external_memory_fd::Device::new(instance, &raw);
+            let memory_types = instance.get_physical_device_memory_properties(physical);
+
+            for (_, _, format, _) in planes {
+                let mut external_info =
+                    vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle_type);
+                let format_info = vk::PhysicalDeviceImageFormatInfo2::default()
+                    .format(format)
+                    .ty(vk::ImageType::TYPE_2D)
+                    .tiling(vk::ImageTiling::LINEAR)
+                    .usage(usage)
+                    .push_next(&mut external_info);
+                let mut external_properties = vk::ExternalImageFormatProperties::default();
+                let mut properties =
+                    vk::ImageFormatProperties2::default().push_next(&mut external_properties);
+                instance
+                    .get_physical_device_image_format_properties2(
+                        physical,
+                        &format_info,
+                        &mut properties,
+                    )
+                    .map_err(|e| format!("linear dma-buf images are not supported: {e}"))?;
+                let features = external_properties
+                    .external_memory_properties
+                    .external_memory_features;
+                if !features.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE) {
+                    return Err("the Vulkan driver cannot export linear images".to_owned());
+                }
+                // Both planes share one allocation, which rules this out.
+                if features.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY) {
+                    return Err("the Vulkan driver exports images only alone".to_owned());
+                }
+            }
+
+            let mut slots = Vec::with_capacity(SLOTS);
+            let mut buffers = Vec::with_capacity(SLOTS);
+            for _ in 0..SLOTS {
+                let mut images = Vec::with_capacity(2);
+                let destroy = |images: &[vk::Image]| {
+                    for image in images {
+                        raw.destroy_image(*image, None);
+                    }
+                };
+                for (plane_width, plane_height, format, _) in planes {
+                    let mut external =
+                        vk::ExternalMemoryImageCreateInfo::default().handle_types(handle_type);
+                    let info = vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(format)
+                        .extent(vk::Extent3D {
+                            width: plane_width,
+                            height: plane_height,
+                            depth: 1,
+                        })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::LINEAR)
+                        .usage(usage)
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                        .initial_layout(vk::ImageLayout::UNDEFINED)
+                        .push_next(&mut external);
+                    match raw.create_image(&info, None) {
+                        Ok(image) => images.push(image),
+                        Err(e) => {
+                            destroy(&images);
+                            return Err(format!("could not create a linear image: {e}"));
+                        }
+                    }
+                }
+                let needs = [
+                    raw.get_image_memory_requirements(images[0]),
+                    raw.get_image_memory_requirements(images[1]),
+                ];
+                // Chroma after luma, page aligned, as VA drivers like it.
+                let align = needs[1].alignment.max(4096);
+                let chroma_at = needs[0].size.div_ceil(align) * align;
+                let size = chroma_at + needs[1].size;
+                let fits = needs[0].memory_type_bits & needs[1].memory_type_bits;
+                let fitting = |index: &u32| fits & (1 << index) != 0;
+                let memory_type = (0..memory_types.memory_type_count)
+                    .filter(fitting)
+                    .find(|index| {
+                        memory_types.memory_types[*index as usize]
+                            .property_flags
+                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    })
+                    .or_else(|| (0..memory_types.memory_type_count).find(fitting));
+                let Some(memory_type) = memory_type else {
+                    destroy(&images);
+                    return Err("no memory type fits both planes".to_owned());
+                };
+                let mut export_info =
+                    vk::ExportMemoryAllocateInfo::default().handle_types(handle_type);
+                let allocate = vk::MemoryAllocateInfo::default()
+                    .allocation_size(size)
+                    .memory_type_index(memory_type)
+                    .push_next(&mut export_info);
+                let memory = match raw.allocate_memory(&allocate, None) {
+                    Ok(memory) => memory,
+                    Err(e) => {
+                        destroy(&images);
+                        return Err(format!("could not allocate dma-buf memory: {e}"));
+                    }
+                };
+                let allocation = Arc::new(Allocation {
+                    device: raw.clone(),
+                    memory,
+                });
+                let bound = raw
+                    .bind_image_memory(images[0], memory, 0)
+                    .and_then(|()| raw.bind_image_memory(images[1], memory, chroma_at));
+                if let Err(e) = bound {
+                    destroy(&images);
+                    return Err(format!("could not bind dma-buf memory: {e}"));
+                }
+                let subresource = vk::ImageSubresource {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    array_layer: 0,
+                };
+                let layouts = [
+                    raw.get_image_subresource_layout(images[0], subresource),
+                    raw.get_image_subresource_layout(images[1], subresource),
+                ];
+                let fd = match export.get_memory_fd(
+                    &vk::MemoryGetFdInfoKHR::default()
+                        .memory(memory)
+                        .handle_type(handle_type),
+                ) {
+                    Ok(fd) => <super::ShareHandle as std::os::fd::FromRawFd>::from_raw_fd(fd),
+                    Err(e) => {
+                        destroy(&images);
+                        return Err(format!("could not export dma-buf memory: {e}"));
+                    }
+                };
+
+                let mut textures = Vec::with_capacity(2);
+                for (image, (plane_width, plane_height, _, format)) in images.iter().zip(planes) {
+                    let size = wgpu::Extent3d {
+                        width: plane_width,
+                        height: plane_height,
+                        depth_or_array_layers: 1,
+                    };
+                    let release = {
+                        let (raw, image, allocation) = (raw.clone(), *image, allocation.clone());
+                        move || {
+                            raw.destroy_image(image, None);
+                            drop(allocation);
+                        }
+                    };
+                    let hal_texture = hal.texture_from_raw(
+                        *image,
+                        &wgpu::hal::TextureDescriptor {
+                            label: Some("hh-player dma-buf plane"),
+                            size,
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format,
+                            usage: wgpu::TextureUses::RESOURCE | wgpu::TextureUses::COPY_DST,
+                            memory_flags: wgpu::hal::MemoryFlags::empty(),
+                            view_formats: Vec::new(),
+                        },
+                        Some(Box::new(release)),
+                    );
+                    textures.push(device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+                        hal_texture,
+                        &wgpu::TextureDescriptor {
+                            label: Some("hh-player dma-buf plane"),
+                            size,
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                | wgpu::TextureUsages::COPY_DST,
+                            view_formats: &[],
+                        },
+                    ));
+                }
+                // The textures own the images and the allocation now.
+                drop(allocation);
+                let Ok(textures) = <[wgpu::Texture; 2]>::try_from(textures) else {
+                    return Err("internal error building a texture slot".to_owned());
+                };
+                slots.push(textures);
+                buffers.push(Dmabuf {
+                    handle: Mutex::new(Some(fd)),
+                    size,
+                    offsets: [layouts[0].offset, chroma_at + layouts[1].offset],
+                    pitches: [layouts[0].row_pitch, layouts[1].row_pitch],
+                });
+            }
+
+            Ok(Textures {
+                pool: Arc::new(Pool {
+                    id: NEXT_POOL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    width,
+                    height,
+                    interop: Interop::Vaapi,
+                    memory: Memory::Dmabuf(buffers),
+                    free: Mutex::new((0..SLOTS).collect()),
+                }),
+                slots,
+            })
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod vaapi {
+    //! The decode thread's half for VA-API: each slot's dma-buf as a VA
+    //! surface, filled by the video processor. libva is loaded at run time,
+    //! with declarations following `va.h`, `va_vpp.h` and `va_drmcommon.h`.
+
+    use std::ffi::{c_int, c_uint, c_void};
+    use std::sync::Arc;
+
+    use super::{Memory, Pool};
+
+    const LIBRARY: &str = "libva.so.2";
+
+    type Display = *mut c_void;
+    type Status = c_int;
+    type Id = c_uint;
+
+    const VA_RT_FORMAT_YUV420: c_uint = 0x1;
+    const VA_PROFILE_NONE: c_int = -1;
+    const VA_ENTRYPOINT_VIDEO_PROC: c_int = 10;
+    const VA_PROGRESSIVE: c_int = 0x1;
+    const VA_PROC_PIPELINE_PARAMETER_BUFFER: c_int = 41;
+    const VA_SURFACE_ATTRIB_MEMORY_TYPE: c_int = 6;
+    const VA_SURFACE_ATTRIB_EXTERNAL_BUFFER_DESCRIPTOR: c_int = 7;
+    const VA_SURFACE_ATTRIB_SETTABLE: c_uint = 0x2;
+    const VA_GENERIC_VALUE_INTEGER: c_int = 1;
+    const VA_GENERIC_VALUE_POINTER: c_int = 3;
+    const VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2: c_int = 0x4000_0000;
+    /// `VA_FOURCC_NV12`, which is also `DRM_FORMAT_NV12`.
+    const NV12: u32 = u32::from_le_bytes(*b"NV12");
+    const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union GenericUnion {
+        i: c_int,
+        p: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct GenericValue {
+        kind: c_int,
+        value: GenericUnion,
+    }
+
+    #[repr(C)]
+    struct SurfaceAttrib {
+        kind: c_int,
+        flags: c_uint,
+        value: GenericValue,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct PrimeObject {
+        fd: c_int,
+        size: u32,
+        modifier: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct PrimeLayer {
+        drm_format: u32,
+        num_planes: u32,
+        object_index: [u32; 4],
+        offset: [u32; 4],
+        pitch: [u32; 4],
+    }
+
+    /// `VADRMPRIMESurfaceDescriptor`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct PrimeDescriptor {
+        fourcc: u32,
+        width: u32,
+        height: u32,
+        num_objects: u32,
+        objects: [PrimeObject; 4],
+        num_layers: u32,
+        layers: [PrimeLayer; 4],
+    }
+
+    #[repr(C)]
+    struct Rectangle {
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+    }
+
+    /// The start of `VAProcPipelineParameterBuffer`; the rest stays zero
+    /// (no filters, no colour standard conversion, no references), and is
+    /// longer than any libva version's struct so the driver never reads past.
+    #[repr(C)]
+    struct PipelineParameters {
+        surface: Id,
+        surface_region: *const Rectangle,
+        surface_color_standard: c_int,
+        output_region: *const Rectangle,
+        rest: [u64; 64],
+    }
+
+    type CreateSurfaces = unsafe extern "C" fn(
+        Display,
+        c_uint,
+        c_uint,
+        c_uint,
+        *mut Id,
+        c_uint,
+        *mut SurfaceAttrib,
+        c_uint,
+    ) -> Status;
+    type DestroySurfaces = unsafe extern "C" fn(Display, *mut Id, c_int) -> Status;
+    type CreateConfig =
+        unsafe extern "C" fn(Display, c_int, c_int, *mut c_void, c_int, *mut Id) -> Status;
+    type DestroyConfig = unsafe extern "C" fn(Display, Id) -> Status;
+    type CreateContext =
+        unsafe extern "C" fn(Display, Id, c_int, c_int, c_int, *mut Id, c_int, *mut Id) -> Status;
+    type DestroyContext = unsafe extern "C" fn(Display, Id) -> Status;
+    type CreateBuffer =
+        unsafe extern "C" fn(Display, Id, c_int, c_uint, c_uint, *mut c_void, *mut Id) -> Status;
+    type DestroyBuffer = unsafe extern "C" fn(Display, Id) -> Status;
+    type BeginPicture = unsafe extern "C" fn(Display, Id, Id) -> Status;
+    type RenderPicture = unsafe extern "C" fn(Display, Id, *mut Id, c_int) -> Status;
+    type EndPicture = unsafe extern "C" fn(Display, Id) -> Status;
+    type SyncSurface = unsafe extern "C" fn(Display, Id) -> Status;
+
+    struct Api {
+        create_surfaces: CreateSurfaces,
+        destroy_surfaces: DestroySurfaces,
+        create_config: CreateConfig,
+        destroy_config: DestroyConfig,
+        create_context: CreateContext,
+        destroy_context: DestroyContext,
+        create_buffer: CreateBuffer,
+        destroy_buffer: DestroyBuffer,
+        begin_picture: BeginPicture,
+        render_picture: RenderPicture,
+        end_picture: EndPicture,
+        sync_surface: SyncSurface,
+        // Keeps the function pointers above valid.
+        _library: libloading::Library,
+    }
+
+    impl Api {
+        fn load() -> Result<Self, String> {
+            // SAFETY: loading libva runs no code with preconditions, and
+            // each symbol is given the signature `va.h` declares for it.
+            unsafe {
+                let library = libloading::Library::new(LIBRARY)
+                    .map_err(|e| format!("could not load libva: {e}"))?;
+                macro_rules! symbol {
+                    ($name:literal) => {
+                        *library
+                            .get(concat!($name, "\0").as_bytes())
+                            .map_err(|e| format!("libva lacks {}: {e}", $name))?
+                    };
+                }
+                Ok(Self {
+                    create_surfaces: symbol!("vaCreateSurfaces"),
+                    destroy_surfaces: symbol!("vaDestroySurfaces"),
+                    create_config: symbol!("vaCreateConfig"),
+                    destroy_config: symbol!("vaDestroyConfig"),
+                    create_context: symbol!("vaCreateContext"),
+                    destroy_context: symbol!("vaDestroyContext"),
+                    create_buffer: symbol!("vaCreateBuffer"),
+                    destroy_buffer: symbol!("vaDestroyBuffer"),
+                    begin_picture: symbol!("vaBeginPicture"),
+                    render_picture: symbol!("vaRenderPicture"),
+                    end_picture: symbol!("vaEndPicture"),
+                    sync_surface: symbol!("vaSyncSurface"),
+                    _library: library,
+                })
+            }
+        }
+    }
+
+    fn check(status: Status, what: &str) -> Result<(), String> {
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(format!("VA-API: {what} failed with status {status}"))
+        }
+    }
+
+    pub(in super::super) struct Importer {
+        api: Api,
+        display: Display,
+        pool_id: u64,
+        width: u32,
+        height: u32,
+        /// One per slot.
+        surfaces: Vec<Id>,
+        config: Option<Id>,
+        context: Option<Id>,
+    }
+
+    impl Importer {
+        /// Wraps every slot of `pool` in a VA surface on `display`, the
+        /// decoder's, and sets up the video processor to copy into them.
+        pub fn new(pool: &Arc<Pool>, display: *mut c_void) -> Result<Self, String> {
+            let Memory::Dmabuf(buffers) = &pool.memory else {
+                return Err("the pool is not for VA-API".to_owned());
+            };
+            let mut importer = Self {
+                api: Api::load()?,
+                display,
+                pool_id: pool.id,
+                width: pool.width,
+                height: pool.height,
+                surfaces: Vec::with_capacity(buffers.len()),
+                config: None,
+                context: None,
+            };
+            // On failure `importer` is dropped, which releases what it holds.
+            for buffer in buffers {
+                let surface = importer.import(buffer)?;
+                importer.surfaces.push(surface);
+            }
+            // SAFETY: `display` is the decoder's live display; the out
+            // pointers are valid for each call.
+            unsafe {
+                let mut config = 0;
+                check(
+                    (importer.api.create_config)(
+                        display,
+                        VA_PROFILE_NONE,
+                        VA_ENTRYPOINT_VIDEO_PROC,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut config,
+                    ),
+                    "creating a video processor",
+                )?;
+                importer.config = Some(config);
+                let mut context = 0;
+                check(
+                    (importer.api.create_context)(
+                        display,
+                        config,
+                        importer.width as c_int,
+                        importer.height as c_int,
+                        VA_PROGRESSIVE,
+                        importer.surfaces.as_mut_ptr(),
+                        importer.surfaces.len() as c_int,
+                        &mut context,
+                    ),
+                    "creating a video processing context",
+                )?;
+                importer.context = Some(context);
+            }
+            Ok(importer)
+        }
+
+        pub fn pool_id(&self) -> u64 {
+            self.pool_id
+        }
+
+        fn import(&self, buffer: &super::Dmabuf) -> Result<Id, String> {
+            let fd = buffer
+                .handle
+                .lock()
+                .ok()
+                .and_then(|mut handle| handle.take())
+                .ok_or("dma-buf was already imported")?;
+            let narrow = |value: u64| {
+                u32::try_from(value).map_err(|_| "dma-buf layout out of range".to_owned())
+            };
+            let mut descriptor = PrimeDescriptor {
+                fourcc: NV12,
+                width: self.width,
+                height: self.height,
+                num_objects: 1,
+                num_layers: 1,
+                ..PrimeDescriptor::default()
+            };
+            descriptor.objects[0] = PrimeObject {
+                fd: std::os::fd::AsRawFd::as_raw_fd(&fd),
+                size: narrow(buffer.size)?,
+                modifier: DRM_FORMAT_MOD_LINEAR,
+            };
+            descriptor.layers[0] = PrimeLayer {
+                drm_format: NV12,
+                num_planes: 2,
+                object_index: [0; 4],
+                offset: [narrow(buffer.offsets[0])?, narrow(buffer.offsets[1])?, 0, 0],
+                pitch: [narrow(buffer.pitches[0])?, narrow(buffer.pitches[1])?, 0, 0],
+            };
+            let mut attributes = [
+                SurfaceAttrib {
+                    kind: VA_SURFACE_ATTRIB_MEMORY_TYPE,
+                    flags: VA_SURFACE_ATTRIB_SETTABLE,
+                    value: GenericValue {
+                        kind: VA_GENERIC_VALUE_INTEGER,
+                        value: GenericUnion {
+                            i: VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                        },
+                    },
+                },
+                SurfaceAttrib {
+                    kind: VA_SURFACE_ATTRIB_EXTERNAL_BUFFER_DESCRIPTOR,
+                    flags: VA_SURFACE_ATTRIB_SETTABLE,
+                    value: GenericValue {
+                        kind: VA_GENERIC_VALUE_POINTER,
+                        value: GenericUnion {
+                            p: (&mut descriptor as *mut PrimeDescriptor).cast(),
+                        },
+                    },
+                },
+            ];
+            let mut surface = 0;
+            // SAFETY: the descriptor describes the buffer the renderer
+            // made; the driver takes its own reference to the dma-buf, so
+            // ours is closed when `fd` drops after the call.
+            check(
+                unsafe {
+                    (self.api.create_surfaces)(
+                        self.display,
+                        VA_RT_FORMAT_YUV420,
+                        self.width,
+                        self.height,
+                        &mut surface,
+                        1,
+                        attributes.as_mut_ptr(),
+                        attributes.len() as c_uint,
+                    )
+                },
+                "importing a dma-buf",
+            )?;
+            drop(fd);
+            Ok(surface)
+        }
+
+        /// Copies decoded `surface` into slot `index` and waits until done.
+        pub fn copy(&mut self, index: usize, surface: u32) -> Result<(), String> {
+            let target = *self.surfaces.get(index).ok_or("no such texture slot")?;
+            let context = self.context.ok_or("no video processing context")?;
+            // Decoded surfaces are often taller than the picture (1088 for
+            // 1080); naming both regions keeps the copy from scaling.
+            let region = Rectangle {
+                x: 0,
+                y: 0,
+                width: self.width as u16,
+                height: self.height as u16,
+            };
+            let mut parameters = PipelineParameters {
+                surface,
+                surface_region: &region,
+                surface_color_standard: 0,
+                output_region: &region,
+                rest: [0; 64],
+            };
+            // SAFETY: the parameters and the region they point at outlive
+            // `end_picture`, after which the driver no longer reads them.
+            unsafe {
+                let mut buffer = 0;
+                check(
+                    (self.api.create_buffer)(
+                        self.display,
+                        context,
+                        VA_PROC_PIPELINE_PARAMETER_BUFFER,
+                        std::mem::size_of::<PipelineParameters>() as c_uint,
+                        1,
+                        (&mut parameters as *mut PipelineParameters).cast(),
+                        &mut buffer,
+                    ),
+                    "creating processing parameters",
+                )?;
+                let result = check(
+                    (self.api.begin_picture)(self.display, context, target),
+                    "starting a frame copy",
+                )
+                .and_then(|()| {
+                    check(
+                        (self.api.render_picture)(self.display, context, &mut buffer, 1),
+                        "copying a frame",
+                    )
+                })
+                .and_then(|()| {
+                    check((self.api.end_picture)(self.display, context), "finishing a frame copy")
+                });
+                (self.api.destroy_buffer)(self.display, buffer);
+                result?;
+                // As with CUDA: the renderer must not sample the slot before
+                // the copy has landed.
+                check((self.api.sync_surface)(self.display, target), "waiting for a frame copy")
+            }
+        }
+    }
+
+    impl Drop for Importer {
+        fn drop(&mut self) {
+            // SAFETY: each id came from this display and is released once.
+            unsafe {
+                if let Some(context) = self.context.take() {
+                    (self.api.destroy_context)(self.display, context);
+                }
+                if let Some(config) = self.config.take() {
+                    (self.api.destroy_config)(self.display, config);
+                }
+                if !self.surfaces.is_empty() {
+                    (self.api.destroy_surfaces)(
+                        self.display,
+                        self.surfaces.as_mut_ptr(),
+                        self.surfaces.len() as c_int,
+                    );
+                }
+            }
         }
     }
 }

@@ -373,6 +373,35 @@ pub fn video_state(answer: &Value) -> crate::VideoState {
     }
 }
 
+/// A video's channel as its watch page shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owner {
+    pub avatar: Option<String>,
+    /// e.g. `"4.56M subscribers"`.
+    pub subscribers: Option<String>,
+}
+
+/// The channel row of a `/next` answer (`videoOwnerRenderer`).
+pub fn owner(page: &Value) -> Option<Owner> {
+    let owner = find(page, "videoOwnerRenderer")?;
+    let avatar = owner
+        .get("thumbnail")
+        .and_then(|thumbnail| thumbnail.get("thumbnails"))
+        .and_then(Value::as_array)
+        .and_then(|thumbnails| thumbnails.last())
+        .and_then(|thumbnail| thumbnail.get("url"))
+        .and_then(Value::as_str)
+        .map(|url| match url.strip_prefix("//") {
+            Some(rest) => format!("https://{rest}"),
+            None => url.to_owned(),
+        });
+    let subscribers = owner.get("subscriberCountText").and_then(text);
+    Some(Owner {
+        avatar,
+        subscribers,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,5 +560,21 @@ mod tests {
         assert_eq!(state.rating, crate::Rating::Dislike);
         assert!(state.subscribed);
         assert_eq!(video_state(&json!({})), crate::VideoState::default());
+    }
+
+    #[test]
+    fn reads_the_channel_row() {
+        let page = json!({"contents": [{"videoOwnerRenderer": {
+            "thumbnail": {"thumbnails": [{"url": "//small"}, {"url": "https://big"}]},
+            "subscriberCountText": {"simpleText": "4.56M subscribers"}
+        }}]});
+        assert_eq!(
+            owner(&page),
+            Some(Owner {
+                avatar: Some("https://big".to_owned()),
+                subscribers: Some("4.56M subscribers".to_owned()),
+            })
+        );
+        assert_eq!(owner(&json!({})), None);
     }
 }

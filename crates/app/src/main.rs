@@ -17,6 +17,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod early;
 mod logger;
 mod options;
 mod progress;
@@ -69,6 +70,8 @@ fn attach_console() {
 fn main() -> iced::Result {
     #[cfg(windows)]
     attach_console();
+    // Before any thread starts: this sets an environment variable.
+    early::prefer_vulkan();
     logger::init();
 
     let options = match options::Options::from_args(std::env::args().skip(1)) {
@@ -78,6 +81,9 @@ fn main() -> iced::Result {
             std::process::exit(2);
         }
     };
+
+    // YouTube's config and player script, while the window comes up.
+    early::start_connecting();
 
     let settings = settings::Settings::load();
     let start_maximized = settings

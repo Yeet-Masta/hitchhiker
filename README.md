@@ -56,6 +56,11 @@ Works today:
 - A Recommended page: an endless grid of videos that keeps loading as you
   scroll (your account's recommendations first when signed in, then searches
   on dozens of topics mixed together), with no length limit
+- Quick starts: YouTube is contacted while the window is still opening, a
+  video's streams are fetched ahead once the pointer rests on its thumbnail,
+  and the watch page takes the channel's picture and subscriber count from
+  the page itself. From launch, `--watch` shows the first picture after
+  about 1.2 s here, 4K included (it was about 2 s)
 - An interface scale fitted to the screen, adjustable with Ctrl `+` / `-` / `0`
 - The original-language audio on videos YouTube has dubbed (automatic dubs
   included), whichever language the dubs are in
@@ -241,8 +246,16 @@ cargo run -p hh-player --example play_url       # player only
   GPU and a Vulkan renderer (Linux and Windows) the
   decoded frames also stay on the GPU
   all the way to the screen (about half the CPU of the copying path at
-  2160p60); `HH_ZEROCOPY=off` turns that off. Other GPUs decode in hardware
-  but copy each frame through system memory. HDR streams are not offered.
+  2160p60; 2160p60 VP9 plays at about a fifth of one CPU core with no late
+  frames); `HH_ZEROCOPY=off` turns that off. On Linux, VA-API (Intel, AMD)
+  has the same kind of path: the decoder's video processor copies each
+  frame into a dma-buf the renderer shares. That path is built but has not
+  yet been run on real Intel or AMD hardware; any failure falls back to
+  copying. Other GPUs decode in hardware but copy each frame through system
+  memory. HDR streams are not offered.
+- **Renderer.** On Windows the interface draws with Vulkan when its loader is
+  installed: also probing Direct3D 12 and OpenGL costs about 0.4 s at start.
+  `WGPU_BACKEND=dx12` (or `gl`, or a list) overrides that.
 - **Accounts.** Whether you subscribe to a channel is known on watch pages
   only; elsewhere the button starts as "Subscribe". Saving to playlists is
   not there.
@@ -281,8 +294,9 @@ saving to playlists, the Share tab.
 
 ## Next steps
 
-1. Zero-copy display for VA-API (Intel, AMD), as there now is for NVIDIA.
-   Linux only; not started.
+1. Run the VA-API zero-copy path on real Intel and AMD Linux machines.
+   On Windows, Intel and AMD GPUs decode through D3D11VA; zero-copy there
+   would share D3D11 textures with Vulkan.
 2. Saving videos to the account's playlists, and the Share tab.
 3. Subscribed state on channel pages, not just watch pages.
 

@@ -14,7 +14,7 @@ serde_json = "1"
 innertube-rs = { git = "https://github.com/caya8205-2/innertube-rs", rev = "8c212dbbb6b7eabed09d1201ede48fc2010e5a55" }
 # Return YouTube Dislike, SponsorBlock and DeArrow (`community`): their own
 # client, the same reqwest innertube-rs already builds.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli"] }
 sha2 = "0.10"
 thiserror = { workspace = true }
 log = { workspace = true }

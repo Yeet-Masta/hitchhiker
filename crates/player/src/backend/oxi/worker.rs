@@ -176,6 +176,7 @@ impl<'a> Worker<'a> {
             log::LevelFilter::Off
         });
 
+        let opening = std::time::Instant::now();
         let mut decoder = Decoder::new(
             input.url.as_str(),
             DecoderOptions {
@@ -194,6 +195,11 @@ impl<'a> Worker<'a> {
             },
         )
         .map_err(|e| format!("could not open stream: {e}"))?;
+        log::info!(
+            "opened the {} input in {:.1?}",
+            if input.video { "video" } else { "audio" },
+            opening.elapsed()
+        );
 
         // Decode one stream of each wanted kind, nothing else. Streams left
         // out are not even downloaded (see the fork's demuxer discard).
@@ -497,20 +503,24 @@ impl<'a> Worker<'a> {
         importer: &mut Option<zerocopy::Importer>,
     ) -> Option<Flow> {
         let (luma, chroma) = (frame.get_gpu_plane(0)?, frame.get_gpu_plane(1)?);
-        let address = |plane: &gpu_video::GpuPlane| match plane.texture {
-            gpu_video::HWTexture::CUDA { resource } => Some(resource as u64),
-            _ => None,
+        let source = match (luma.texture, chroma.texture) {
+            (
+                gpu_video::HWTexture::CUDA { resource: luma_address },
+                gpu_video::HWTexture::CUDA { resource: chroma_address },
+            ) => zerocopy::Source::Cuda([
+                zerocopy::CudaPlane {
+                    address: luma_address as u64,
+                    row_bytes: luma.row_bytes,
+                },
+                zerocopy::CudaPlane {
+                    address: chroma_address as u64,
+                    row_bytes: chroma.row_bytes,
+                },
+            ]),
+            (gpu_video::HWTexture::VAAPI { resource }, _) => zerocopy::Source::Vaapi(resource),
+            _ => return None,
         };
-        let planes = [
-            zerocopy::Source {
-                address: address(&luma)?,
-                row_bytes: luma.row_bytes,
-            },
-            zerocopy::Source {
-                address: address(&chroma)?,
-                row_bytes: chroma.row_bytes,
-            },
-        ];
+        let interop = source.interop();
         let (width, height) = (frame.width(), frame.height());
 
         let pool = {
@@ -519,10 +529,12 @@ impl<'a> Worker<'a> {
                 return None;
             }
             match &link.pool {
-                Some(pool) if (pool.width, pool.height) == (width, height) => pool.clone(),
+                Some(pool) if (pool.width, pool.height, pool.interop) == (width, height, interop) => {
+                    pool.clone()
+                }
                 // The renderer makes one the next time it draws.
                 _ => {
-                    link.wanted = Some((width, height));
+                    link.wanted = Some((width, height, interop));
                     return None;
                 }
             }
@@ -559,7 +571,7 @@ impl<'a> Worker<'a> {
             }
             thread::sleep(Duration::from_millis(2));
         };
-        if let Err(error) = importer.as_mut()?.copy(slot.index, planes) {
+        if let Err(error) = importer.as_mut()?.copy(slot.index, source) {
             give_up(self.shared, error);
             return None;
         }

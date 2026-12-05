@@ -651,10 +651,13 @@ impl App {
         let shown = self.shelf_shown(shelf);
         let width = self.grid_item_width();
         let items = shelf.videos.iter().take(shown).map(|video| {
-            lockup::grid(
-                self.lockup(video),
-                Message::Navigate(Route::Watch(video.id.clone())),
-                width,
+            prefetch_on_hover(
+                lockup::grid(
+                    self.lockup(video),
+                    Message::Navigate(Route::Watch(video.id.clone())),
+                    width,
+                ),
+                &video.id,
             )
         });
 
@@ -731,10 +734,13 @@ impl App {
                     ));
                 }
                 for video in &page.videos {
-                    list = list.push(hh_ui::hairline()).push(lockup::tile(
-                        self.lockup(video),
-                        Message::Navigate(Route::Watch(video.id.clone())),
-                        self.search_width() - 2.0 * theme::CARD_PADDING,
+                    list = list.push(hh_ui::hairline()).push(prefetch_on_hover(
+                        lockup::tile(
+                            self.lockup(video),
+                            Message::Navigate(Route::Watch(video.id.clone())),
+                            self.search_width() - 2.0 * theme::CARD_PADDING,
+                        ),
+                        &video.id,
                     ));
                 }
                 if let Some(more) = self.more_button(page.continuation.is_some()) {
@@ -824,9 +830,12 @@ impl App {
             .align_y(iced::Center);
         related = related.push(up_next);
         for video in &page.related {
-            related = related.push(lockup::related(
-                self.lockup(video),
-                Message::Navigate(Route::Watch(video.id.clone())),
+            related = related.push(prefetch_on_hover(
+                lockup::related(
+                    self.lockup(video),
+                    Message::Navigate(Route::Watch(video.id.clone())),
+                ),
+                &video.id,
             ));
         }
         // The watch page is always taller than the window: no extra space.
@@ -1074,10 +1083,13 @@ impl App {
         let mut grid = column![space().height(first as f32 * pitch)];
         for chunk in videos[first * columns..(last * columns).min(videos.len())].chunks(columns) {
             let items = chunk.iter().map(|video| {
-                lockup::grid(
-                    self.lockup(video),
-                    Message::Navigate(Route::Watch(video.id.clone())),
-                    width,
+                prefetch_on_hover(
+                    lockup::grid(
+                        self.lockup(video),
+                        Message::Navigate(Route::Watch(video.id.clone())),
+                        width,
+                    ),
+                    &video.id,
                 )
             });
             grid = grid.push(container(row(items).spacing(theme::GAP)).height(pitch));
@@ -1343,7 +1355,7 @@ impl App {
                 let (from, to) = self.list_band(videos.len(), PLAYLIST_LIST_TOP, PLAYLIST_PITCH);
                 let mut list = column![space().height(from as f32 * PLAYLIST_PITCH)];
                 for (index, video) in videos.iter().enumerate().take(to).skip(from) {
-                    list = list.push(
+                    list = list.push(prefetch_on_hover(
                         container(lockup::playlist_row(
                             index + 1,
                             self.lockup(video),
@@ -1351,7 +1363,8 @@ impl App {
                             row_width,
                         ))
                         .height(PLAYLIST_PITCH),
-                    );
+                        &video.id,
+                    ));
                 }
                 list = list.push(space().height((videos.len() - to) as f32 * PLAYLIST_PITCH));
 
@@ -1776,11 +1789,9 @@ impl App {
         let from = queue.index.saturating_sub(BEFORE);
         let mut list = column![heading].spacing(6);
         for (index, video) in queue.videos.iter().enumerate().skip(from).take(SHOWN) {
-            let row = lockup::playlist_row(
-                index + 1,
-                self.lockup(video),
-                Message::QueueJump(index),
-                row_width,
+            let row = prefetch_on_hover(
+                lockup::playlist_row(index + 1, self.lockup(video), Message::QueueJump(index), row_width),
+                &video.id,
             );
             list = list.push(if index == queue.index {
                 container(row)
@@ -1862,6 +1873,18 @@ fn service<'a>(
     ]
     .spacing(4)
     .into()
+}
+
+/// `element`, a video's lockup, set to fetch the video's streams ahead
+/// once the pointer rests on it (see `Message::VideoHovered`).
+fn prefetch_on_hover<'a>(
+    element: impl Into<Element<'a, Message>>,
+    id: &str,
+) -> Element<'a, Message> {
+    iced::widget::mouse_area(element)
+        .on_enter(Message::VideoHovered(id.to_owned()))
+        .on_exit(Message::VideoUnhovered(id.to_owned()))
+        .into()
 }
 
 /// Gap between the side bar and a page that sets no padding of its own:

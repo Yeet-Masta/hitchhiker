@@ -241,6 +241,8 @@ struct WatchExtras {
     published: Option<String>,
     likes: Option<String>,
     related_continuation: Option<String>,
+    /// The channel's picture and subscriber count, as the page shows them.
+    owner: Option<extras::Owner>,
 }
 
 /// A connected YouTube session. Cheap to clone; clones share their state.
@@ -267,7 +269,24 @@ impl Client {
     /// Opens a session: fetches YouTube's client config and the current
     /// player script (needed to decipher stream URLs). Takes about a second.
     pub async fn connect() -> Result<Self> {
-        let yt = Innertube::new().await?;
+        let started = std::time::Instant::now();
+        // `Innertube::new` fetches the session's config, then the player
+        // script; they come from different places, so fetch both at once.
+        // The script needs no cookies, and gets a client of its own.
+        let script_client = reqwest::Client::builder()
+            .gzip(true)
+            .brotli(true)
+            .build()
+            .map_err(|e| ApiError::Network(e.to_string()))?;
+        let (session, player) = tokio::join!(
+            innertube_rs::Session::create(innertube_rs::SessionOptions::default()),
+            innertube_rs::Player::create(&script_client, None),
+        );
+        let yt = Innertube {
+            session: std::sync::Arc::new(session?),
+            player: std::sync::Arc::new(player?),
+        };
+        log::info!("connected in {:.1?}", started.elapsed());
         // A copy of the session (same configuration and HTTP connection
         // pool) whose sign-in state is its own.
         let account = Innertube {
@@ -994,7 +1013,7 @@ impl Client {
     /// Metadata and related videos for one video.
     pub async fn watch(&self, video_id: &str) -> Result<WatchPage> {
         // The second request is for two figures the first does not carry.
-        let (info, extras) = tokio::join!(
+        let (info, mut extras) = tokio::join!(
             self.yt.get_info(video_id, None),
             self.watch_extras(video_id),
         );
@@ -1008,7 +1027,17 @@ impl Client {
             }
         })?;
 
-        let channel = self.channel(&details.channel_id, &details.author).await;
+        // The watch page names the channel's picture and subscriber count;
+        // looking the channel up instead takes a second or more.
+        let channel = match extras.owner.take() {
+            Some(owner) if owner.avatar.is_some() => ChannelSummary {
+                id: details.channel_id.clone(),
+                name: details.author.clone(),
+                avatar_url: owner.avatar,
+                subscribers: owner.subscribers,
+            },
+            _ => self.channel(&details.channel_id, &details.author).await,
+        };
 
         let related = info
             .watch_next
@@ -1044,6 +1073,7 @@ impl Client {
                 published: extras::published(&page),
                 likes: extras::likes(&page),
                 related_continuation: extras::related_continuation(&page),
+                owner: extras::owner(&page),
             },
             Err(e) => {
                 log::info!("watch page extras for {video_id} unavailable: {e}");

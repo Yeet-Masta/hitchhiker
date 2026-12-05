@@ -265,6 +265,10 @@ impl VideoFrameInterface for FfmpegVideoFrame {
     }
 
     fn get_gpu_plane(&mut self, plane: usize) -> Option<GpuPlane> {
+        #[cfg(target_os = "linux")]
+        if self.avframe.format() == Pixel::VAAPI && plane < 2 {
+            return unsafe { self.vaapi_plane(plane) };
+        }
         if self.avframe.format() != Pixel::CUDA || plane >= 2 { return None; }
         unsafe {
             use ffmpeg_next::ffi::*;
@@ -348,5 +352,34 @@ mod mac_ffi {
     #[link(name = "CoreVideo", kind = "framework")]
     unsafe extern "C" {
         pub fn CVPixelBufferGetPixelFormatType(pixelBuffer: CVPixelBufferRef) -> u32;
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl FfmpegVideoFrame {
+    /// Both planes of a VA-API frame are the one `VASurfaceID` in `data[3]`;
+    /// the context is the `VADisplay` it belongs to.
+    unsafe fn vaapi_plane(&self, plane: usize) -> Option<GpuPlane> {
+        use ffmpeg_next::ffi::*;
+        // SAFETY: the frame is a live VA-API frame (the caller checked);
+        // its frames and device contexts outlive it.
+        unsafe {
+            let frame = &*self.avframe.as_ptr();
+            if frame.hw_frames_ctx.is_null() { return None; }
+            let frames = (*frame.hw_frames_ctx).data as *const AVHWFramesContext;
+            if frames.is_null() || (*frames).device_ctx.is_null() { return None; }
+            // `AVVAAPIDeviceContext` (hwcontext_vaapi.h) starts with the
+            // `VADisplay`; read by position, as for CUDA above.
+            let hwctx = (*(*frames).device_ctx).hwctx as *const *mut std::ffi::c_void;
+            if hwctx.is_null() || (*hwctx).is_null() { return None; }
+            let shift = if plane == 0 { 0 } else { 1 };
+            Some(GpuPlane {
+                texture: HWTexture::VAAPI { resource: frame.data[3] as usize as u32 },
+                row_bytes: 0,
+                width: (frame.width as u32 + shift) >> shift,
+                height: (frame.height as u32 + shift) >> shift,
+                device_context: *hwctx,
+            })
+        }
     }
 }

@@ -263,19 +263,12 @@ pub unsafe fn get_transfer_formats_to_gpu(frame: *mut ffi::AVFrame) -> Vec<forma
 }
 
 pub fn is_hardware_format(format: ffi::AVPixelFormat) -> bool {
-    format == ffi::AVPixelFormat::AV_PIX_FMT_CUDA ||
-    format == ffi::AVPixelFormat::AV_PIX_FMT_DXVA2_VLD ||
-    format == ffi::AVPixelFormat::AV_PIX_FMT_VDPAU ||
-    format == ffi::AVPixelFormat::AV_PIX_FMT_D3D11 ||
-    format == ffi::AVPixelFormat::AV_PIX_FMT_D3D11VA_VLD ||
-    format == ffi::AVPixelFormat::AV_PIX_FMT_D3D12 ||
-    format == ffi::AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX ||
-    format == ffi::AVPixelFormat::AV_PIX_FMT_MEDIACODEC ||
-    format == ffi::AVPixelFormat::AV_PIX_FMT_OPENCL ||
-    format == ffi::AVPixelFormat::AV_PIX_FMT_QSV ||
-    format == ffi::AVPixelFormat::AV_PIX_FMT_MMAL ||
-    format == ffi::AVPixelFormat::AV_PIX_FMT_VULKAN ||
-    format == ffi::AVPixelFormat::AV_PIX_FMT_VAAPI
+    // FFmpeg marks every hardware surface format itself; a list of them
+    // would name formats (D3D12) that older FFmpeg versions lack.
+    unsafe {
+        let descriptor = ffi::av_pix_fmt_desc_get(format);
+        !descriptor.is_null() && (*descriptor).flags & ffi::AV_PIX_FMT_FLAG_HWACCEL as u64 != 0
+    }
 }
 
 pub fn initialize_hwframes_context(encoder_ctx: *mut ffi::AVCodecContext, _frame_ctx: *mut ffi::AVFrame, type_: DeviceType, pixel_format: ffi::AVPixelFormat, size: (u32, u32), init_hwframes: bool, device_name: Option<&str>) -> Result<(), ()> {

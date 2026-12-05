@@ -28,6 +28,10 @@ hh-ui = { workspace = true }
 hh-player = { workspace = true, default-features = false }
 iced = { workspace = true }
 log = { workspace = true }
+tokio = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+libloading = "0.8"
 
 [build-dependencies]
 # The .exe's icon and version details, from assets/hitchhiker.ico.
