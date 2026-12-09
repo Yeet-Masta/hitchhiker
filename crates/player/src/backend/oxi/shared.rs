@@ -41,10 +41,6 @@ pub(super) struct VideoFrame {
     /// (see `zerocopy`); `planes` is then empty.
     pub gpu: Option<super::zerocopy::Slot>,
     pub matrix: ColorMatrix,
-    /// The keyframe a seek landed on, before the frame asked for: shown at
-    /// once so the picture moves right away, but not a reason to start the
-    /// clock (see `video_ready`).
-    pub preview: bool,
 }
 
 impl VideoFrame {
@@ -208,8 +204,8 @@ pub(super) struct Shared {
     /// The time-stretcher for speeds other than 1, and the seek generation
     /// its buffered sound belongs to.
     stretch: Mutex<Option<(u64, super::stretch::Stretch)>>,
-    /// When the current seek began, and whether its first picture and its
-    /// exact frame reached the screen yet: logged for timing seeks.
+    /// When the current seek began, until its frame reached the screen:
+    /// logged for timing seeks.
     seek_timing: Mutex<Option<SeekTiming>>,
 }
 
@@ -217,7 +213,6 @@ struct SeekTiming {
     serial: u64,
     target_us: i64,
     started: Instant,
-    first_shown: bool,
 }
 
 /// A poisoned lock only means another thread panicked mid-update; the data
@@ -310,7 +305,7 @@ impl Shared {
             return true;
         }
         let queue = lock(&self.video);
-        let counts = |f: &Arc<VideoFrame>| f.serial == serial && !f.preview;
+        let counts = |f: &Arc<VideoFrame>| f.serial == serial;
         queue.frames.iter().any(counts) || queue.current.as_ref().is_some_and(counts)
     }
 
@@ -348,7 +343,6 @@ impl Shared {
             serial,
             target_us: position_us,
             started: Instant::now(),
-            first_shown: false,
         });
         self.wake_workers();
         serial
@@ -427,22 +421,13 @@ impl Shared {
         let Some(seek) = timing.as_mut().filter(|t| t.serial == frame.serial) else {
             return;
         };
-        let elapsed = seek.started.elapsed();
-        if !seek.first_shown {
-            seek.first_shown = true;
-            log::debug!(
-                "seek to {:.1} s: first picture after {elapsed:.0?} (at {:.2} s)",
-                seek.target_us as f64 / 1e6,
-                frame.pts_us as f64 / 1e6
-            );
-        }
-        if !frame.preview {
-            log::debug!(
-                "seek to {:.1} s: exact frame after {elapsed:.0?}",
-                seek.target_us as f64 / 1e6
-            );
-            *timing = None;
-        }
+        log::debug!(
+            "seek to {:.1} s: frame at {:.2} s shown after {:.0?}",
+            seek.target_us as f64 / 1e6,
+            frame.pts_us as f64 / 1e6,
+            seek.started.elapsed()
+        );
+        *timing = None;
     }
 
     /// How long until the next queued frame is due, so the surface can

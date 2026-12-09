@@ -204,6 +204,10 @@ pub enum Message {
     /// Stop playing through the playlist.
     ClearQueue,
     ToggleAutoplay,
+    /// The resolution videos start at, from the settings.
+    SetQuality(u32),
+    /// YouTube's answer to adding a video to the account's watch history.
+    MarkedWatched(String, Result<(), ApiError>),
     /// The queue's playlist ran out of fetched videos; here are more.
     QueueMoreLoaded(String, Result<VideoPage, ApiError>),
     /// Third-party services: switching them, and what they answered.
@@ -1705,7 +1709,11 @@ impl App {
                 }
                 log::info!("streams after {:.1?}", self.opened.elapsed());
                 let (streams, preferred) = match result {
-                    Ok(streams) => arrange_streams(streams, self.player.capabilities()),
+                    Ok(streams) => arrange_streams(
+                        streams,
+                        self.player.capabilities(),
+                        self.settings.quality.unwrap_or(settings::DEFAULT_QUALITY),
+                    ),
                     Err(e) => {
                         self.watch_state.player_error = Some(e.to_string());
                         return Task::none();
@@ -1729,6 +1737,12 @@ impl App {
                     .take()
                     .or_else(|| self.progress.resume_point(&id));
                 self.play_stream(first);
+                self.mark_watched(id)
+            }
+            Message::MarkedWatched(id, result) => {
+                if let Err(e) = result {
+                    log::warn!("could not add {id} to the watch history: {e}");
+                }
                 Task::none()
             }
 
@@ -1840,6 +1854,11 @@ impl App {
             }
             Message::ToggleAutoplay => {
                 self.settings.autoplay = !self.settings.autoplay;
+                self.settings.save();
+                Task::none()
+            }
+            Message::SetQuality(height) => {
+                self.settings.quality = Some(height);
                 self.settings.save();
                 Task::none()
             }
@@ -2791,6 +2810,25 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// Adds a video whose playback is starting to the account's YouTube
+    /// watch history, as YouTube's own players do.
+    fn mark_watched(&self, id: String) -> Task<Message> {
+        let Remote::Ready(client) = &self.client else {
+            return Task::none();
+        };
+        if !self.signed_in {
+            return Task::none();
+        }
+        let client = client.clone();
+        Task::perform(
+            async move {
+                let result = client.mark_watched(&id).await;
+                (id, result)
+            },
+            |(id, result)| Message::MarkedWatched(id, result),
+        )
+    }
+
     fn play_stream(&mut self, index: usize) {
         let Some(stream) = self.watch_state.streams.get(index) else {
             return;
@@ -3098,7 +3136,6 @@ fn media_source(stream: &StreamOption) -> MediaSource {
 
 /// Resolution a video starts at when the backend offers a choice: sharp
 /// enough for the 854x480 player, cheap enough to decode on anything.
-const PREFERRED_HEIGHT: u32 = 720;
 
 /// Keeps the streams this backend can play, best first, and picks the one to
 /// start with.
@@ -3111,6 +3148,7 @@ const PREFERRED_HEIGHT: u32 = 720;
 fn arrange_streams(
     streams: Vec<StreamOption>,
     capabilities: Capabilities,
+    preferred_height: u32,
 ) -> (Vec<StreamOption>, usize) {
     let mut streams: Vec<StreamOption> = streams
         .into_iter()
@@ -3154,7 +3192,7 @@ fn arrange_streams(
 
     let preferred = streams
         .iter()
-        .position(|s| s.height.is_some_and(|h| h <= PREFERRED_HEIGHT))
+        .position(|s| s.height.is_some_and(|h| h <= preferred_height))
         .unwrap_or(0);
     (streams, preferred)
 }
@@ -3213,7 +3251,7 @@ mod tests {
             manifest_variants: true,
             ..Capabilities::default()
         };
-        let (streams, preferred) = arrange_streams(offered(), caps);
+        let (streams, preferred) = arrange_streams(offered(), caps, 720);
         assert_eq!(
             summary(&streams),
             vec![
@@ -3234,7 +3272,7 @@ mod tests {
             manifest_variants: false,
             ..Capabilities::default()
         };
-        let (streams, preferred) = arrange_streams(offered(), caps);
+        let (streams, preferred) = arrange_streams(offered(), caps, 720);
         assert_eq!(
             summary(&streams),
             vec![
@@ -3248,7 +3286,7 @@ mod tests {
 
     #[test]
     fn bare_backend_keeps_only_single_files() {
-        let (streams, preferred) = arrange_streams(offered(), Capabilities::default());
+        let (streams, preferred) = arrange_streams(offered(), Capabilities::default(), 720);
         assert_eq!(
             summary(&streams),
             vec![(StreamKind::Progressive, Some(360))]

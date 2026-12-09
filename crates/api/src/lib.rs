@@ -46,6 +46,24 @@ use model::{FeedNext, HomeNext, TopicCursor, TopicState};
 
 pub type Result<T> = std::result::Result<T, ApiError>;
 
+/// A client playback nonce: 16 characters YouTube's players make up per
+/// playback to tie its stats requests together.
+fn playback_nonce() -> String {
+    use std::hash::BuildHasher;
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    // Each `RandomState` is seeded at random: two of them give 128 bits.
+    let random = || std::collections::hash_map::RandomState::new().hash_one(0u8);
+    let mut bits = (u128::from(random()) << 64) | u128::from(random());
+    (0..16)
+        .map(|_| {
+            let c = ALPHABET[(bits & 63) as usize] as char;
+            bits >>= 6;
+            c
+        })
+        .collect()
+}
+
 /// Shown on the home page when YouTube gives an anonymous client no feed,
 /// `TOPICS_PER_PAGE` at a time as the page is scrolled.
 const FALLBACK_SHELVES: &[&str] = &[
@@ -870,6 +888,80 @@ impl Client {
             .await?;
         extras::account(&answer)
             .ok_or_else(|| ApiError::Upstream("no account in the account list".to_owned()))
+    }
+
+    /// Adds `video_id` to the account's watch history, as YouTube's own
+    /// players do when playback starts: the player response for the account
+    /// names a stats URL, and fetching it (with the account's sign-in and a
+    /// playback id) records the view.
+    pub async fn mark_watched(&self, video_id: &str) -> Result<()> {
+        let sts = self.tv_signature_timestamp().await?;
+        let payload = serde_json::json!({
+            "videoId": video_id,
+            "playbackContext": { "contentPlaybackContext": { "signatureTimestamp": sts } },
+        });
+        let player = self.account_request("/player", payload).await?;
+        let base = player
+            .pointer("/playbackTracking/videostatsPlaybackUrl/baseUrl")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                let status = player.pointer("/playabilityStatus/status").and_then(|s| s.as_str());
+                let reason = player.pointer("/playabilityStatus/reason").and_then(|s| s.as_str());
+                ApiError::Upstream(format!(
+                    "no playback tracking URL ({} {})",
+                    status.unwrap_or("?"),
+                    reason.unwrap_or("")
+                ))
+            })?;
+        let mut url = reqwest::Url::parse(base)
+            .map_err(|e| ApiError::Upstream(format!("bad playback tracking URL: {e}")))?;
+        url.query_pairs_mut()
+            .append_pair("ver", "2")
+            .append_pair("cpn", &playback_nonce());
+        let session = &self.account.session;
+        let mut headers = reqwest::header::HeaderMap::new();
+        session.apply_auth_headers(&mut headers, false).await?;
+        let response = session
+            .http_client
+            .get(url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| ApiError::Network(e.to_string()))?;
+        if !response.status().is_success() {
+            return Err(ApiError::Upstream(format!(
+                "YouTube refused the view: {}",
+                response.status()
+            )));
+        }
+        Ok(())
+    }
+
+    /// The signature timestamp the TV client's `/player` wants: the 8-digit
+    /// one of the player script's `_tcl` variant (yt-dlp's `FORCE_STS_V8`).
+    /// With the usual 5-digit one it answers "The page needs to be
+    /// reloaded". Read once per run.
+    async fn tv_signature_timestamp(&self) -> Result<u64> {
+        static STS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        if let Some(sts) = STS.get() {
+            return Ok(*sts);
+        }
+        let url = format!(
+            "{}/s/player/{}/player_ias_tcl.vflset/en_US/base.js",
+            innertube_rs::constants::YOUTUBE_BASE_URL,
+            self.yt.player.player_id
+        );
+        let script = async { self.yt.session.http_client.get(url).send().await?.text().await }
+            .await
+            .map_err(|e| ApiError::Network(e.to_string()))?;
+        let sts = script
+            .split_once("signatureTimestamp:")
+            .and_then(|(_, rest)| {
+                let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+                rest[..digits].parse().ok()
+            })
+            .ok_or_else(|| ApiError::Upstream("no signature timestamp in the TV player script".to_owned()))?;
+        Ok(*STS.get_or_init(|| sts))
     }
 
     /// Whether the account rated `video_id` and subscribes to its channel.

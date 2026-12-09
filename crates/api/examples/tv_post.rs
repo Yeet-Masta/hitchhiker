@@ -3,6 +3,9 @@
 //! file. A development aid for the account code in `hh_api`.
 //!
 //! `cargo run -p hh-api --example tv_post -- /next '{"videoId":"…"}' out.json`
+//!
+//! `HH_CLIENT=TV_SIMPLY` posts as another client. A `/player` request gets
+//! the player script's signature timestamp added (`HH_STS` overrides it).
 
 use innertube_rs::Innertube;
 use serde_json::Value;
@@ -11,7 +14,7 @@ use serde_json::Value;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let endpoint = args.next().unwrap_or_else(|| "/account/accounts_list".to_owned());
-    let payload: Value = serde_json::from_str(&args.next().unwrap_or_else(|| "{}".to_owned()))?;
+    let mut payload: Value = serde_json::from_str(&args.next().unwrap_or_else(|| "{}".to_owned()))?;
     let out = args.next().unwrap_or_else(|| "tv.json".to_owned());
 
     #[cfg(windows)]
@@ -26,7 +29,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     yt.session
         .sign_in_with_tokens(serde_json::from_value(saved["tokens"].clone())?)
         .await?;
-    let response = yt.session.post_innertube_client("TV", &endpoint, payload).await?;
+    if endpoint == "/player" {
+        let sts = std::env::var("HH_STS").ok().and_then(|v| v.parse::<u32>().ok());
+        println!("web player signature timestamp: {}", yt.player.decipherer.signature_timestamp);
+        payload["playbackContext"]["contentPlaybackContext"]["signatureTimestamp"] =
+            sts.unwrap_or(yt.player.decipherer.signature_timestamp).into();
+    }
+    let client = std::env::var("HH_CLIENT").unwrap_or_else(|_| "TV".to_owned());
+    let response = yt.session.post_innertube_client(&client, &endpoint, payload).await?;
     let status = response.status();
     let body: Value = response.json().await?;
     std::fs::write(&out, serde_json::to_string_pretty(&body)?)?;

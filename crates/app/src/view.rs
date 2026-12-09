@@ -1478,6 +1478,26 @@ impl App {
         .spacing(8)
         .align_y(iced::Center);
 
+        let wanted = self.settings.quality.unwrap_or(crate::settings::DEFAULT_QUALITY);
+        let mut qualities = row![].spacing(8);
+        for height in crate::settings::QUALITIES {
+            let label = match height {
+                2160 => "2160p (4K)",
+                1440 => "1440p",
+                1080 => "1080p",
+                720 => "720p",
+                480 => "480p",
+                360 => "360p",
+                240 => "240p",
+                _ => "144p",
+            };
+            qualities = qualities.push(choice(
+                label,
+                height == wanted,
+                Message::SetQuality(height),
+            ));
+        }
+
         let mut content = column![
             hh_ui::section_title("Settings"),
             group(
@@ -1495,6 +1515,11 @@ impl App {
                     .size(14)
                     .text_size(13)
                     .on_toggle(|_| Message::ToggleAutoplay),
+            ),
+            group(
+                "Preferred quality",
+                "Videos start at this resolution, or the closest lower one offered. The player's quality menu still switches any video.",
+                qualities.wrap(),
             ),
         ]
         .spacing(24);

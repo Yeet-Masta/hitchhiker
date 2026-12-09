@@ -33,7 +33,16 @@ pub struct Settings {
     /// Whether the first related video starts when one ends (outside a
     /// playlist, which always goes on to its next video).
     pub autoplay: bool,
+    /// The resolution videos start at (the tallest offered that is not
+    /// taller); `None` until one was picked, which means `DEFAULT_QUALITY`.
+    pub quality: Option<u32>,
 }
+
+/// The resolution videos start at until the user picks one.
+pub const DEFAULT_QUALITY: u32 = 720;
+
+/// The resolutions the settings offer, tallest first.
+pub const QUALITIES: [u32; 8] = [2160, 1440, 1080, 720, 480, 360, 240, 144];
 
 /// What SponsorBlock skips until the user picks: the three categories that
 /// are never the video's own content.
@@ -104,6 +113,9 @@ impl Settings {
                         .ok()
                         .filter(|volume| (0.0..=1.0).contains(volume));
                 }
+                ("quality", value) => {
+                    settings.quality = value.parse().ok().filter(|h| QUALITIES.contains(h));
+                }
                 ("screen_scale", value) => {
                     settings.screen_scale = value
                         .parse()
@@ -135,6 +147,10 @@ impl Settings {
         }
         if let Some(scale) = self.screen_scale {
             text.push_str(&format!("screen_scale={scale}\n"));
+        }
+        if let Some(quality) = self.quality {
+            text.push_str(&format!("quality={quality}
+"));
         }
         if let Some(volume) = self.volume {
             text.push_str(&format!("volume={volume:.2}\n"));
@@ -246,6 +262,7 @@ mod tests {
                 sponsorblock_categories: vec!["sponsor".to_owned(), "intro".to_owned()],
                 dearrow: true,
                 autoplay: true,
+                quality: Some(1440),
             },
         ] {
             assert_eq!(Settings::parse(&settings.to_text()), settings);
