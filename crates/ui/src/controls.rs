@@ -16,6 +16,9 @@ pub struct Controls<'a, Message> {
     pub position: f64,
     /// `None` for live streams or before the duration is known.
     pub duration: Option<f64>,
+    /// Seconds from the start that are downloaded, shown on the seek bar
+    /// past the playhead.
+    pub buffered: Option<f64>,
     pub volume: f64,
     pub muted: bool,
     /// Label of the active stream ("360p", "1080p60"); pressing it opens
@@ -220,11 +223,23 @@ pub fn controls<'a, Message: Clone + 'a>(
     let seekable = c.duration.is_some();
     let duration = c.duration.unwrap_or(0.0).max(0.1);
 
-    let progress = slider(0.0..=duration, c.position.min(duration), c.on_seek)
+    let position = c.position.min(duration);
+    let progress = slider(0.0..=duration, position, c.on_seek)
         .step(0.1)
         .on_release(c.on_seek_release)
         .height(SEEK_HEIGHT)
-        .style(|_: &Theme, status| rail_style(theme::accent(), status));
+        .style(move |_: &Theme, status| {
+            let mut style = rail_style(theme::accent(), status);
+            if let (true, Some(buffered)) = (seekable, c.buffered) {
+                style.rail.backgrounds.1 = cached_rail(
+                    &style,
+                    width,
+                    position / duration,
+                    (buffered / duration).clamp(0.0, 1.0),
+                );
+            }
+            style
+        });
     // Marks lie over the rail; they take no input, so the slider under
     // them still gets every click and drag.
     let progress: Element<'a, Message> = if c.marks.is_empty() || !seekable {
@@ -373,6 +388,36 @@ fn chrome_button<'a, Message: Clone + 'a>(
         })
 }
 
+/// The rail right of the playhead: [`theme::PLAYER_CACHED`] up to
+/// `buffered`, the plain rail after it. Positions are fractions of the
+/// duration; `width` is the slider's.
+///
+/// iced fills that part of the rail as one quad starting at the handle's
+/// middle, so the edge is placed within that quad.
+fn cached_rail(style: &slider::Style, width: f32, position: f64, buffered: f64) -> iced::Background {
+    let handle = match style.handle.shape {
+        slider::HandleShape::Circle { radius } => radius * 2.0,
+        slider::HandleShape::Rectangle { width, .. } => f32::from(width),
+    };
+    let track = (width - handle).max(1.0);
+    let start = track * position as f32 + handle / 2.0;
+    let end = track * buffered as f32 + handle / 2.0;
+    let length = width - start;
+    if length <= 0.0 || end <= start {
+        return theme::PLAYER_RAIL.into();
+    }
+    let edge = ((end - start) / length).clamp(0.0, 1.0);
+    // Stops at equal offsets replace each other; a hair apart they still
+    // give a sharp edge.
+    let after = (edge + 0.0005).min(1.0);
+    iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
+        .add_stop(0.0, theme::PLAYER_CACHED)
+        .add_stop(edge, theme::PLAYER_CACHED)
+        .add_stop(after, theme::PLAYER_RAIL)
+        .add_stop(1.0, theme::PLAYER_RAIL)
+        .into()
+}
+
 fn rail_style(filled: Color, status: slider::Status) -> slider::Style {
     let active = !matches!(status, slider::Status::Active);
     slider::Style {
@@ -389,5 +434,37 @@ fn rail_style(filled: Color, status: slider::Status) -> slider::Style {
             border_width: 0.0,
             border_color: Color::TRANSPARENT,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stops(background: iced::Background) -> Vec<(f32, Color)> {
+        match background {
+            iced::Background::Gradient(iced::Gradient::Linear(linear)) => {
+                linear.stops.iter().flatten().map(|s| (s.offset, s.color)).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cached_edge_sits_where_the_download_ends() {
+        // No handle (not hovered): the right quad runs from 25% to the end;
+        // cached up to 50% is a third of it.
+        let style = rail_style(theme::accent(), slider::Status::Active);
+        let stops = stops(cached_rail(&style, 400.0, 0.25, 0.5));
+        assert_eq!(stops.len(), 4);
+        assert!((stops[1].0 - 1.0 / 3.0).abs() < 1e-3, "{stops:?}");
+        assert_eq!(stops[0].1, theme::PLAYER_CACHED);
+        assert_eq!(stops[3].1, theme::PLAYER_RAIL);
+    }
+
+    #[test]
+    fn nothing_cached_ahead_is_the_plain_rail() {
+        let style = rail_style(theme::accent(), slider::Status::Hovered);
+        assert_eq!(cached_rail(&style, 400.0, 0.5, 0.4), theme::PLAYER_RAIL.into());
     }
 }

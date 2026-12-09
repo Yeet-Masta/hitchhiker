@@ -968,6 +968,7 @@ impl App {
                 ended: state == PlaybackState::Ended,
                 position,
                 duration,
+                buffered: self.player.buffered().map(|d| d.as_secs_f64()),
                 volume: self.player.volume(),
                 muted: self.player.muted(),
                 quality: streams

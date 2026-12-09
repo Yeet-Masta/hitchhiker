@@ -2803,7 +2803,18 @@ impl App {
             stream.kind
         );
 
-        if let Err(e) = self.player.load(media_source(stream)) {
+        // A backend that can start at a position opens the new stream there,
+        // so nothing of the video's start shows first.
+        let start = if self.player.capabilities().start_position {
+            self.watch_state.resume_at.take()
+        } else {
+            None
+        };
+        let loaded = match start {
+            Some(start) => self.player.load_at(media_source(stream), start),
+            None => self.player.load(media_source(stream)),
+        };
+        if let Err(e) = loaded {
             log::warn!("player rejected stream {index}: {e}");
             self.stream_failed(e.to_string());
         }
@@ -2812,6 +2823,10 @@ impl App {
     /// Moves on to the next untried stream, or surfaces the error.
     fn stream_failed(&mut self, error: String) {
         let current = self.watch_state.stream;
+        // The next stream carries on from here.
+        if self.watch_state.resume_at.is_none() && self.player.position() > Duration::ZERO {
+            self.watch_state.resume_at = Some(self.player.position());
+        }
         if !self.watch_state.failed_streams.contains(&current) {
             self.watch_state.failed_streams.push(current);
         }
@@ -3196,6 +3211,7 @@ mod tests {
             split_streams: true,
             adaptive_manifests: true,
             manifest_variants: true,
+            ..Capabilities::default()
         };
         let (streams, preferred) = arrange_streams(offered(), caps);
         assert_eq!(
@@ -3216,6 +3232,7 @@ mod tests {
             split_streams: false,
             adaptive_manifests: true,
             manifest_variants: false,
+            ..Capabilities::default()
         };
         let (streams, preferred) = arrange_streams(offered(), caps);
         assert_eq!(

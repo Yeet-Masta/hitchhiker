@@ -146,10 +146,15 @@ impl VideoBackend for OxiVideoBackend {
             // there is no switching with the available bandwidth.
             adaptive_manifests: true,
             manifest_variants: true,
+            start_position: true,
         }
     }
 
     fn load(&mut self, source: MediaSource) -> Result<(), PlayerError> {
+        self.load_at(source, Duration::ZERO)
+    }
+
+    fn load_at(&mut self, source: MediaSource, start: Duration) -> Result<(), PlayerError> {
         let (video_url, audio_url, max_height) = match &source {
             MediaSource::Muxed { url } => (url.clone(), None, None),
             MediaSource::Split {
@@ -212,10 +217,20 @@ impl VideoBackend for OxiVideoBackend {
 
         let (status_tx, status) = mpsc::channel();
         let opening = inputs.len();
+        // A start position is the workers' first command, taken before they
+        // decode anything: the first picture is from there, not the start.
+        let start_us = start.as_micros() as i64;
+        let first_seek = (start_us > 0).then(|| (start_us, shared.begin_seek(start_us)));
         let commands = inputs
             .into_iter()
             .map(|input| {
                 let (tx, rx) = mpsc::channel();
+                if let Some((position_us, serial)) = first_seek {
+                    let _ = tx.send(Command::Seek {
+                        position_us,
+                        serial,
+                    });
+                }
                 worker::spawn(input, shared.clone(), rx, status_tx.clone());
                 tx
             })
@@ -348,6 +363,17 @@ impl VideoBackend for OxiVideoBackend {
 
     fn duration(&self) -> Option<Duration> {
         self.session.as_ref().and_then(|s| s.duration)
+    }
+
+    fn buffered(&self) -> Option<Duration> {
+        let session = self.session.as_ref().filter(|s| s.loaded)?;
+        let until = session.shared.buffered_us();
+        let until = if until == i64::MAX {
+            session.duration?
+        } else {
+            Duration::from_micros(until.max(0) as u64)
+        };
+        Some(session.duration.map_or(until, |d| until.min(d)))
     }
 
     fn state(&self) -> PlaybackState {

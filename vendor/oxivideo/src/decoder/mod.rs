@@ -26,6 +26,10 @@ pub struct DecoderOptions {
     /// the next part of the stream is still being fetched. `None` reads each
     /// packet when the decoder asks for it. FFmpeg backend only.
     pub read_ahead_bytes: Option<usize>,
+    /// With `read_ahead_bytes`: kept up to date with the timestamp (in
+    /// microseconds) up to which the input is in memory, `i64::MAX` once the
+    /// whole rest of it is.
+    pub buffered_until_us: Option<std::sync::Arc<std::sync::atomic::AtomicI64>>,
 }
 
 #[enum_dispatch::enum_dispatch(DecoderBackend)]
@@ -38,8 +42,7 @@ pub trait DecoderInterface {
     fn get_video_info(&self) -> Result<VideoInfo, VideoProcessingError>;
 
     /// Length of the whole input in microseconds, when the container knows it.
-    fn duration_us(&self) -> Option<i64> { None }
-}
+    fn duration_us(&self) -> Option<i64> { None }}
 
 pub struct Decoder {
     inner: DecoderBackend,

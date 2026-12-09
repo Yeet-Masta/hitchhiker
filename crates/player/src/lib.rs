@@ -100,6 +100,9 @@ pub struct Capabilities {
     /// Honours `max_height` of a manifest, i.e. can be pinned to one of its
     /// resolutions. Implies `adaptive_manifests`.
     pub manifest_variants: bool,
+    /// [`load_at`](VideoBackend::load_at) starts at the position it is
+    /// given, without first showing the start of the media.
+    pub start_position: bool,
 }
 
 /// The single source of truth for "what is the player doing right now".
@@ -202,6 +205,14 @@ pub trait VideoBackend {
     /// An `Err` means the source was rejected up front and nothing changed.
     fn load(&mut self, source: MediaSource) -> Result<(), PlayerError>;
 
+    /// Like [`load`](Self::load), starting at `start`. Backends without
+    /// [`Capabilities::start_position`] ignore `start`: the caller seeks
+    /// once playback runs.
+    fn load_at(&mut self, source: MediaSource, start: Duration) -> Result<(), PlayerError> {
+        let _ = start;
+        self.load(source)
+    }
+
     /// Stops playback and releases the source. State returns to `Idle`.
     fn unload(&mut self);
 
@@ -232,6 +243,13 @@ pub trait VideoBackend {
 
     /// Total length, or `None` when unknown (not loaded, live stream).
     fn duration(&self) -> Option<Duration>;
+
+    /// How far from the start the media is downloaded and in memory: the
+    /// seek bar shows it, and seeks up to it need no new download. `None`
+    /// when the backend cannot tell.
+    fn buffered(&self) -> Option<Duration> {
+        None
+    }
 
     fn state(&self) -> PlaybackState;
 

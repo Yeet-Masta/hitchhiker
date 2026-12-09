@@ -31,26 +31,101 @@ struct StreamInfo {
 struct ReadAhead {
     queue: Mutex<ReadQueue>,
     changed: Condvar,
-    /// Compressed bytes to hold before the reader pauses.
+    /// Compressed bytes to hold before the reader pauses; also how much
+    /// already decoded data is kept for seeking back.
     limit: usize,
+    /// Each stream's time base, to turn packet timestamps into microseconds.
+    time_bases: Vec<ffmpeg_next::Rational>,
+    /// Where [`ReadQueue::until_us`] is published for other threads.
+    buffered: Option<Arc<std::sync::atomic::AtomicI64>>,
+}
+
+/// A packet in memory.
+struct Queued {
+    packet: ffmpeg_next::Packet,
+    /// Timestamps already in microseconds: a decoded packet put back by a
+    /// seek. Packets from the demuxer are in their stream's time base.
+    us: bool,
+}
+
+impl Queued {
+    fn pts_us(&self, time_bases: &[ffmpeg_next::Rational]) -> Option<i64> {
+        let ts = self.packet.pts().or(self.packet.dts())?;
+        if self.us { return Some(ts); }
+        Some(ts.rescale(*time_bases.get(self.packet.stream())?, (1, 1000000)))
+    }
 }
 
 #[derive(Default)]
 struct ReadQueue {
-    packets: VecDeque<ffmpeg_next::Packet>,
+    /// Demuxed and not yet decoded, in input order.
+    packets: VecDeque<Queued>,
     bytes: usize,
+    /// Packets already decoded, oldest first, directly before `packets` in
+    /// the input. A seek that lands in `history` or `packets` starts from
+    /// memory instead of fetching the input again.
+    history: VecDeque<Queued>,
+    history_bytes: usize,
+    /// Latest timestamp in memory, microseconds.
+    until_us: i64,
     /// Why reading stopped: end of input, or an error. Cleared by a seek.
     end: Option<ffmpeg_next::Error>,
     stop: bool,
+    /// A seek waits for the context: start no new read until it is done.
+    seek_pending: bool,
+}
+
+impl ReadQueue {
+    /// Moves packets from `packets` and `history` so that `packets` starts
+    /// at the last keyframe of `stream` at or before `timestamp_us`. Returns
+    /// whether memory covers that position; if not, nothing moves.
+    fn rewind_to(&mut self, stream: usize, timestamp_us: i64, time_bases: &[ffmpeg_next::Rational]) -> bool {
+        let at_end = matches!(self.end, Some(ffmpeg_next::Error::Eof));
+        let covered = at_end || self.history.iter().chain(&self.packets).any(|entry| {
+            entry.packet.stream() == stream && entry.pts_us(time_bases).is_some_and(|t| t >= timestamp_us)
+        });
+        if !covered { return false; }
+        let start = self.history.iter().chain(&self.packets).enumerate()
+            .filter(|(_, entry)| {
+                entry.packet.stream() == stream && entry.packet.is_key()
+                    && entry.pts_us(time_bases).is_some_and(|t| t <= timestamp_us)
+            })
+            .map(|(index, _)| index)
+            .last();
+        let Some(start) = start else { return false };
+
+        let mut all = std::mem::take(&mut self.history);
+        all.extend(self.packets.drain(..));
+        self.packets = all.split_off(start);
+        self.history = all;
+        self.bytes = self.packets.iter().map(|entry| entry.packet.size()).sum();
+        self.history_bytes = self.history.iter().map(|entry| entry.packet.size()).sum();
+        true
+    }
+
+    /// Drops the oldest decoded packets beyond `limit` bytes.
+    fn trim_history(&mut self, limit: usize) {
+        while self.history_bytes > limit {
+            let Some(entry) = self.history.pop_front() else { break };
+            self.history_bytes -= entry.packet.size();
+        }
+    }
 }
 
 impl ReadAhead {
+    fn publish(&self, queue: &ReadQueue) {
+        if let Some(buffered) = &self.buffered {
+            let until = if matches!(queue.end, Some(ffmpeg_next::Error::Eof)) { i64::MAX } else { queue.until_us };
+            buffered.store(until, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     fn run(self: Arc<Self>, context: Arc<Mutex<format::context::Input>>) {
         let mut errors = 0;
         loop {
             {
                 let mut queue = self.queue.lock();
-                while !queue.stop && (queue.bytes >= self.limit || queue.end.is_some()) {
+                while !queue.stop && (queue.bytes >= self.limit || queue.end.is_some() || queue.seek_pending) {
                     self.changed.wait(&mut queue);
                 }
                 if queue.stop { return; }
@@ -65,8 +140,12 @@ impl ReadAhead {
             match result {
                 Ok(..) => {
                     errors = 0;
-                    queue.bytes += packet.size();
-                    queue.packets.push_back(packet);
+                    let entry = Queued { packet, us: false };
+                    if let Some(t) = entry.pts_us(&self.time_bases) {
+                        queue.until_us = queue.until_us.max(t);
+                    }
+                    queue.bytes += entry.packet.size();
+                    queue.packets.push_back(entry);
                 },
                 Err(e) => {
                     errors += 1;
@@ -75,6 +154,7 @@ impl ReadAhead {
                     }
                 },
             }
+            self.publish(&queue);
             drop(queue);
             drop(context);
             self.changed.notify_all();
@@ -85,7 +165,14 @@ impl ReadAhead {
 pub struct FfmpegDecoder {
     context: Arc<Mutex<format::context::Input>>,
     reader: Option<Arc<ReadAhead>>,
+    /// Whether `reader`'s thread runs. It starts with the first read, not
+    /// at open: a seek before then (a start position) moves the input
+    /// before anything is fetched, instead of breaking off a download from
+    /// the start, which can leave an HLS connection stuck.
+    reader_started: bool,
     current_packet: ffmpeg_next::Packet,
+    /// `current_packet`'s timestamps are already in microseconds.
+    current_us: bool,
 
     /// Demuxer reached the end; decoders are being drained.
     packets_ended: bool,
@@ -102,7 +189,11 @@ pub struct FfmpegDecoder {
     /// up the network read in progress instead of finishing it first.
     seek_abort: Arc<std::sync::atomic::AtomicBool>,
 
-    stream_state: Vec<StreamInfo>
+    stream_state: Vec<StreamInfo>,
+
+    /// For an HLS media playlist: where each segment starts, microseconds,
+    /// as FFmpeg's HLS demuxer counts them. See `seek`.
+    hls_segments: Vec<i64>,
 }
 
 /// Demuxer errors tolerated in a row before `next_frame` gives up.
@@ -129,21 +220,65 @@ impl DecoderInterface for FfmpegDecoder {
             .filter(|x| x.info.decode)
             .min_by_key(|x| !matches!(x.info.stream_type, StreamType::Video))
             .map(|x| x.info.index);
+
+        // Within what is already in memory (just ahead, or just behind):
+        // restart the decoders there and leave the input where it is.
+        if let (Some(reader), Some(reference)) = (&self.reader, reference) {
+            let mut queue = reader.queue.lock();
+            if queue.rewind_to(reference, timestamp_us, &reader.time_bases) {
+                queue.trim_history(reader.limit);
+                reader.publish(&queue);
+                drop(queue);
+                reader.changed.notify_all();
+                self.reset_decoding();
+                return Ok(true);
+            }
+        }
         {
-            // A read under way (waiting for a segment, say) holds the
-            // context; abort it rather than wait. The reader records the
-            // abort as the end of input, which the queue reset below undoes.
-            self.seek_abort.store(true, std::sync::atomic::Ordering::Relaxed);
-            let mut context = self.context.lock();
+            // A read under way holds the context. While data flows it ends
+            // within milliseconds: let it, and keep the reader from starting
+            // another. Breaking off a read mid-transfer leaves the TLS
+            // connection broken, and FFmpeg 9.1's HLS demuxer can then fail
+            // `av_assert0(v->input)` and abort the whole process. Only a read
+            // stuck waiting on the network for seconds is aborted. The reader
+            // records the abort as the end of input, which the queue reset
+            // below undoes.
+            if let Some(reader) = &self.reader { reader.queue.lock().seek_pending = true; }
+            let mut context = match self.context.try_lock_for(std::time::Duration::from_secs(3)) {
+                Some(context) => context,
+                None => {
+                    self.seek_abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.context.lock()
+                },
+            };
             self.seek_abort.store(false, std::sync::atomic::Ordering::Relaxed);
             if let Some(reader) = &self.reader {
                 let mut queue = reader.queue.lock();
                 queue.packets.clear();
                 queue.bytes = 0;
+                queue.history.clear();
+                queue.history_bytes = 0;
                 queue.end = None;
+                queue.seek_pending = false;
+                queue.until_us = timestamp_us;
+                reader.publish(&queue);
             }
+            // FFmpeg's HLS demuxer seeks to the segment holding the target,
+            // then drops every packet before the first keyframe at or after
+            // it. YouTube's segments hold one keyframe, at their start, so a
+            // seek to the target itself fetches and throws away the rest of
+            // its segment (seconds at 4K) and lands on the next one. Asked
+            // for the segment's start, the first packet is its keyframe;
+            // callers decode on from there to the exact frame.
+            let video = reference.is_some_and(|index| matches!(self.stream_state[index].info.stream_type, StreamType::Video));
+            let segment_start = video.then(|| segment_start(&self.hls_segments, timestamp_us)).flatten();
             let by_stream = reference.and_then(|index| context.stream(index).map(|s| (index, s.time_base()))).is_some_and(|(index, time_base)| {
-                let position = timestamp_us.rescale((1, 1000000), time_base);
+                let position = match segment_start {
+                    // Rounded up, so that FFmpeg's rounding down back to
+                    // microseconds still lands in this segment.
+                    Some(start) => unsafe { ffi::av_rescale_rnd(start, time_base.denominator() as i64, 1000000 * time_base.numerator() as i64, ffi::AVRounding::AV_ROUND_UP) },
+                    None => timestamp_us.rescale((1, 1000000), time_base),
+                };
                 unsafe { ffi::av_seek_frame(context.as_mut_ptr(), index as i32, position, ffi::AVSEEK_FLAG_BACKWARD) >= 0 }
             });
             if !by_stream {
@@ -155,18 +290,7 @@ impl DecoderInterface for FfmpegDecoder {
             }
         }
         if let Some(reader) = &self.reader { reader.changed.notify_all(); }
-        for state in &mut self.stream_state {
-            match &mut state.decoder {
-                Some(OpenedDecoder::Video(decoder)) => decoder.flush(),
-                Some(OpenedDecoder::Audio(decoder)) => decoder.flush(),
-                None => { }
-            }
-        }
-        self.current_packet = ffmpeg_next::Packet::empty();
-        self.packets_ended = false;
-        self.pending_stream = None;
-        self.drain_index = 0;
-        self.read_errors = 0;
+        self.reset_decoding();
         Ok(true)
     }
 
@@ -350,7 +474,10 @@ impl DecoderInterface for FfmpegDecoder {
 
             let time_base = self.stream_state[index].info.time_base;
             let time_base = ffmpeg_next::Rational::new(time_base.0, time_base.1);
-            self.current_packet.rescale_ts(time_base, (1, 1000000)); // rescale to microseconds
+            if !self.current_us {
+                self.current_packet.rescale_ts(time_base, (1, 1000000)); // rescale to microseconds
+                self.current_us = true;
+            }
 
             let sent = match self.stream_state[index].decoder.as_mut() {
                 Some(OpenedDecoder::Video(decoder)) => decoder.send_packet(&self.current_packet),
@@ -367,12 +494,50 @@ impl DecoderInterface for FfmpegDecoder {
                     return Err(e.into());
                 }
             }
+            self.retire_packet();
             self.pending_stream = Some(index);
         }
     }
 }
 
 impl FfmpegDecoder {
+    /// Flushes the decoders after a seek; the next frames start afresh.
+    fn reset_decoding(&mut self) {
+        for state in &mut self.stream_state {
+            match &mut state.decoder {
+                Some(OpenedDecoder::Video(decoder)) => decoder.flush(),
+                Some(OpenedDecoder::Audio(decoder)) => decoder.flush(),
+                None => { }
+            }
+        }
+        self.current_packet = ffmpeg_next::Packet::empty();
+        self.current_us = false;
+        self.packets_ended = false;
+        self.pending_stream = None;
+        self.drain_index = 0;
+        self.read_errors = 0;
+    }
+
+    fn start_reader(&mut self) {
+        if std::mem::replace(&mut self.reader_started, true) { return; }
+        let Some(reader) = &self.reader else { return };
+        let (worker, context) = (reader.clone(), self.context.clone());
+        // Detached: it ends when the decoder is dropped (see `Drop`).
+        if let Err(e) = std::thread::Builder::new().name("gpu-video-read".into()).spawn(move || worker.run(context)) {
+            log::error!("Failed to start the read-ahead thread: {e}");
+        }
+    }
+
+    /// Keeps the packet just sent to a decoder, for seeking back.
+    fn retire_packet(&mut self) {
+        let Some(reader) = &self.reader else { return };
+        let packet = std::mem::replace(&mut self.current_packet, ffmpeg_next::Packet::empty());
+        let mut queue = reader.queue.lock();
+        queue.history_bytes += packet.size();
+        queue.history.push_back(Queued { packet, us: self.current_us });
+        queue.trim_history(reader.limit);
+    }
+
     fn open_decoder(&mut self, index: usize) -> Result<Option<OpenedDecoder>, VideoProcessingError> {
         let context = self.context.lock();
         let Some(stream) = context.stream(index) else { return Ok(None) };
@@ -424,16 +589,19 @@ impl FfmpegDecoder {
 
     /// Puts the next packet of the input into `current_packet`.
     fn read_packet(&mut self) -> Result<(), ffmpeg_next::Error> {
+        self.start_reader();
         let Some(reader) = &self.reader else {
+            self.current_us = false;
             return self.current_packet.read(&mut self.context.lock());
         };
         let mut queue = reader.queue.lock();
         loop {
-            if let Some(packet) = queue.packets.pop_front() {
-                queue.bytes -= packet.size();
+            if let Some(entry) = queue.packets.pop_front() {
+                queue.bytes -= entry.packet.size();
                 drop(queue);
                 reader.changed.notify_all();
-                self.current_packet = packet;
+                self.current_packet = entry.packet;
+                self.current_us = entry.us;
                 return Ok(());
             }
             if let Some(end) = queue.end { return Err(end); }
@@ -472,6 +640,22 @@ impl FfmpegDecoder {
         for (k, v) in &options.custom_options {
             if !OWN_OPTIONS.contains(&k.as_str()) { options_avdict.set(k, v); }
         }
+
+        // An HLS media playlist is read a second time, alongside FFmpeg's
+        // own open, for its segment times (see `seek`).
+        let segments_fetch = match &input {
+            IoType::FileOrUrl(url) if (url.starts_with("http://") || url.starts_with("https://")) && url.contains(".m3u8") => {
+                let url = url.to_string();
+                let http_options: Vec<(String, String)> = options.custom_options.iter()
+                    .filter(|(k, _)| !OWN_OPTIONS.contains(&k.as_str()))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                std::thread::Builder::new().name("gpu-video-playlist".into())
+                    .spawn(move || read_url(&url, &http_options).and_then(|text| hls_segment_starts(&String::from_utf8_lossy(&text))))
+                    .ok()
+            },
+            _ => None,
+        };
 
         let input_context = match input {
             IoType::FileOrUrl(mut s) => {
@@ -569,19 +753,19 @@ impl FfmpegDecoder {
 
         let context = Arc::new(Mutex::new(input_context));
         let reader = options.read_ahead_bytes.filter(|bytes| *bytes > 0).map(|limit| {
-            let reader = Arc::new(ReadAhead { queue: Mutex::default(), changed: Condvar::new(), limit });
-            let (worker, context) = (reader.clone(), context.clone());
-            // Detached: it ends when the decoder is dropped (see `Drop`).
-            if let Err(e) = std::thread::Builder::new().name("gpu-video-read".into()).spawn(move || worker.run(context)) {
-                log::error!("Failed to start the read-ahead thread: {e}");
-            }
-            reader
+            let time_bases = stream_state.iter().map(|state| ffmpeg_next::Rational::new(state.info.time_base.0, state.info.time_base.1)).collect();
+            let buffered = options.buffered_until_us.clone();
+            if let Some(buffered) = &buffered { buffered.store(0, std::sync::atomic::Ordering::Relaxed); }
+            // The thread starts with the first read (see `start_reader`).
+            Arc::new(ReadAhead { queue: Mutex::default(), changed: Condvar::new(), limit, time_bases, buffered })
         });
 
         Ok(Self {
             context,
             reader,
+            reader_started: false,
             current_packet: ffmpeg_next::Packet::empty(),
+            current_us: false,
 
             packets_ended: false,
             pending_stream: None,
@@ -590,9 +774,63 @@ impl FfmpegDecoder {
             open_options: options,
             seek_abort,
 
-            stream_state
+            stream_state,
+            hls_segments: segments_fetch.and_then(|fetch| fetch.join().ok().flatten()).unwrap_or_default(),
         })
     }
+}
+
+/// Reads a whole (small) resource through FFmpeg's own I/O, with the same
+/// protocol options as the input.
+fn read_url(url: &str, options: &[(String, String)]) -> Option<Vec<u8>> {
+    let mut dictionary = Dictionary::new();
+    for (k, v) in options { dictionary.set(k, v); }
+    let url = std::ffi::CString::new(url).ok()?;
+    unsafe {
+        let mut io: *mut ffi::AVIOContext = std::ptr::null_mut();
+        let mut dictionary = dictionary.disown();
+        let opened = ffi::avio_open2(&mut io, url.as_ptr(), ffi::AVIO_FLAG_READ, std::ptr::null(), &mut dictionary);
+        ffi::av_dict_free(&mut dictionary);
+        if opened < 0 { return None; }
+        let mut out = Vec::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = ffi::avio_read(io, buffer.as_mut_ptr(), buffer.len() as i32);
+            if read <= 0 { break; }
+            out.extend_from_slice(&buffer[..read as usize]);
+            if out.len() > 16 * 1024 * 1024 { break; }
+        }
+        ffi::avio_closep(&mut io);
+        Some(out)
+    }
+}
+
+/// Start of each segment of an HLS media playlist, in microseconds, the way
+/// FFmpeg's HLS demuxer adds them up (each `#EXTINF` truncated to whole
+/// microseconds). `None` for a master playlist or one without segments.
+fn hls_segment_starts(playlist: &str) -> Option<Vec<i64>> {
+    if playlist.contains("#EXT-X-STREAM-INF") { return None; }
+    let mut starts = Vec::new();
+    let mut position = 0i64;
+    let mut duration = None;
+    for line in playlist.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            let seconds = rest.split(',').next().and_then(|x| x.trim().parse::<f64>().ok())?;
+            duration = Some((seconds * 1000000.0) as i64);
+        } else if !line.is_empty() && !line.starts_with('#') {
+            if let Some(duration) = duration.take() {
+                starts.push(position);
+                position += duration;
+            }
+        }
+    }
+    (!starts.is_empty()).then_some(starts)
+}
+
+/// Start of the segment holding `timestamp_us`.
+fn segment_start(starts: &[i64], timestamp_us: i64) -> Option<i64> {
+    let after = starts.partition_point(|start| *start <= timestamp_us);
+    after.checked_sub(1).map(|index| starts[index])
 }
 
 impl Drop for FfmpegDecoder {
@@ -612,5 +850,87 @@ fn chroma_from_log2(cw: u8, ch: u8) -> String {
         (2, 0) => "4:1:1".to_string(),
         (2, 1) => "4:1:0".to_string(),
         _ => format!("unknown (log2_chroma_w={cw}, log2_chroma_h={ch})"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Time base of one millisecond, as in WebM.
+    fn time_bases() -> Vec<ffmpeg_next::Rational> { vec![ffmpeg_next::Rational::new(1, 1000)] }
+
+    fn packet(ms: i64, key: bool) -> Queued {
+        let mut packet = ffmpeg_next::Packet::copy(&[0u8; 100]);
+        packet.set_pts(Some(ms));
+        packet.set_stream(0);
+        if key { packet.set_flags(ffmpeg_next::packet::Flags::KEY); }
+        Queued { packet, us: false }
+    }
+
+    /// Keyframes every second, 0 to 9 s, frames every 250 ms. The first
+    /// `played` packets are decoded already.
+    fn queue(played: usize) -> ReadQueue {
+        let mut queue = ReadQueue::default();
+        for i in 0..40 {
+            let entry = packet(i * 250, i % 4 == 0);
+            if (i as usize) < played { queue.history.push_back(entry) } else { queue.packets.push_back(entry) }
+        }
+        queue
+    }
+
+    fn first_ms(queue: &ReadQueue) -> Option<i64> { queue.packets.front().and_then(|e| e.pts_us(&time_bases())).map(|us| us / 1000) }
+
+    #[test]
+    fn seeks_ahead_within_memory_from_the_keyframe_before() {
+        let mut queue = queue(8);
+        assert!(queue.rewind_to(0, 6_600_000, &time_bases()));
+        assert_eq!(first_ms(&queue), Some(6000));
+        assert_eq!(queue.history.len(), 24);
+        assert_eq!(queue.bytes, 16 * 100);
+    }
+
+    #[test]
+    fn seeks_back_into_decoded_packets() {
+        let mut queue = queue(30);
+        assert!(queue.rewind_to(0, 1_300_000, &time_bases()));
+        assert_eq!(first_ms(&queue), Some(1000));
+        assert_eq!(queue.packets.len(), 36);
+    }
+
+    #[test]
+    fn leaves_memory_alone_past_what_is_downloaded() {
+        let mut queue = queue(8);
+        assert!(!queue.rewind_to(0, 20_000_000, &time_bases()));
+        assert_eq!(first_ms(&queue), Some(2000));
+        assert_eq!(queue.history.len(), 8);
+    }
+
+    #[test]
+    fn needs_a_keyframe_at_or_before_the_target() {
+        let mut queue = ReadQueue::default();
+        for i in 1..8 { queue.packets.push_back(packet(i * 250, i == 4)); }
+        assert!(!queue.rewind_to(0, 500_000, &time_bases()));
+        assert!(queue.rewind_to(0, 1_200_000, &time_bases()));
+    }
+
+    #[test]
+    fn hls_segments_add_up_like_ffmpeg() {
+        let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:7\n#EXT-X-MAP:URI=\"init\"\n#EXTINF:4.033,\nseg0.ts\n#EXTINF:7.0,\nseg1.ts\n#EXTINF:4.167,\nseg2.ts\n#EXT-X-ENDLIST\n";
+        let starts = hls_segment_starts(playlist).unwrap();
+        assert_eq!(starts, vec![0, (4.033f64 * 1e6) as i64, (4.033f64 * 1e6) as i64 + 7_000_000]);
+        assert_eq!(segment_start(&starts, 5_000_000), Some(starts[1]));
+        assert_eq!(segment_start(&starts, starts[2]), Some(starts[2]));
+        assert_eq!(segment_start(&starts, 0), Some(0));
+        assert!(hls_segment_starts("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n").is_none());
+    }
+
+    #[test]
+    fn history_keeps_the_newest_bytes() {
+        let mut queue = queue(30);
+        queue.history_bytes = 3000;
+        queue.trim_history(1000);
+        assert_eq!(queue.history.len(), 10);
+        assert_eq!(queue.history.front().and_then(|e| e.pts_us(&time_bases())), Some(5_000_000));
     }
 }

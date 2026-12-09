@@ -245,6 +245,8 @@ pub fn thumb_placeholder() -> Color {
 /// The HTML5 player chrome of the period.
 pub const PLAYER_CHROME: Color = Color::from_rgb8(0x1b, 0x1b, 0x1b);
 pub const PLAYER_RAIL: Color = Color::from_rgb8(0x44, 0x44, 0x44);
+/// The stretch of the seek bar past the playhead that is already downloaded.
+pub const PLAYER_CACHED: Color = Color::from_rgb8(0x2e, 0x2e, 0x2e);
 pub const PLAYER_TEXT: Color = Color::from_rgb8(0xcc, 0xcc, 0xcc);
 
 // ---------------------------------------------------------------- metrics

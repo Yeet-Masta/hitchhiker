@@ -28,6 +28,7 @@ fn main() -> Result<(), VideoProcessingError> {
             custom_options: HashMap::from([("threads".to_string(), "0".to_string())]),
             interrupt: None,
         read_ahead_bytes: std::env::var("GPU_VIDEO_READ_AHEAD").ok().and_then(|x| x.parse().ok()),
+            buffered_until_us: None,
         },
     )?;
 

@@ -18,9 +18,11 @@ use super::zerocopy;
 
 /// Sent by browsers; some CDNs refuse FFmpeg's default `Lavf/…` agent.
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
-/// Compressed data fetched ahead of the decoder: roughly ten seconds of the
-/// heaviest stream offered (2160p60 runs at about 25 Mbit/s).
-const VIDEO_READ_AHEAD_BYTES: usize = 32 * 1024 * 1024;
+/// Compressed data fetched ahead of the decoder, and kept behind it after
+/// decoding: about 30 seconds each way of the heaviest stream offered
+/// (2160p60 runs at about 25 Mbit/s), minutes at 1080p. A seek within that
+/// needs no download.
+const VIDEO_READ_AHEAD_BYTES: usize = 96 * 1024 * 1024;
 const AUDIO_READ_AHEAD_BYTES: usize = 1024 * 1024;
 /// Largest byte range asked for in one HTTP request (see `run`).
 const HTTP_REQUEST_BYTES: u64 = 10 * 1024 * 1024;
@@ -172,6 +174,13 @@ impl<'a> Worker<'a> {
                 // connection so each range costs no new TLS handshake.
                 options.insert("request_size".to_owned(), HTTP_REQUEST_BYTES.to_string());
                 options.insert("multiple_requests".to_owned(), "1".to_owned());
+            } else {
+                // By default FFmpeg's HLS demuxer requests the next segment on
+                // a second connection while it reads the current one. A seek
+                // throws both away, and at 2160p the second download competes
+                // with the one the seek needs: one connection made far seeks
+                // show their first picture in about 0.2 s instead of 0.3-0.6 s.
+                options.insert("http_multiple".to_owned(), "0".to_owned());
             }
         }
 
@@ -210,6 +219,11 @@ impl<'a> Worker<'a> {
                     VIDEO_READ_AHEAD_BYTES
                 } else {
                     AUDIO_READ_AHEAD_BYTES
+                }),
+                buffered_until_us: Some(if input.video {
+                    shared.video_buffered_us.clone()
+                } else {
+                    shared.audio_buffered_us.clone()
                 }),
             },
         )
@@ -340,6 +354,14 @@ impl<'a> Worker<'a> {
                 // dropped everything queued under the old one.
                 worker.serial = serial;
                 seek_started = Some(std::time::Instant::now());
+                log::debug!(
+                    "seek to {:.1} s ({} in memory up to {:.1} s)",
+                    position_us as f64 / 1e6,
+                    if input.video { "video" } else { "audio" },
+                    (if input.video { &shared.video_buffered_us } else { &shared.audio_buffered_us })
+                        .load(Ordering::Relaxed) as f64
+                        / 1e6
+                );
                 match decoder.seek(position_us) {
                     Ok(_) => {
                         audio_converter.reset();

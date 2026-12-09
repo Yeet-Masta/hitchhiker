@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -188,6 +188,11 @@ pub(super) struct Shared {
     pub audio_serial: AtomicU64,
     pub video_eof: AtomicBool,
     pub audio_eof: AtomicBool,
+    /// How far each kind's input is in memory, in microseconds (`i64::MAX`:
+    /// to the end). Written by the decoders' read-ahead threads; a kind
+    /// with no input of its own stays at `i64::MAX`.
+    pub video_buffered_us: Arc<AtomicI64>,
+    pub audio_buffered_us: Arc<AtomicI64>,
 
     /// Where the renderer and the decode thread arrange zero-copy display.
     gpu: Mutex<super::zerocopy::Link>,
@@ -203,6 +208,16 @@ pub(super) struct Shared {
     /// The time-stretcher for speeds other than 1, and the seek generation
     /// its buffered sound belongs to.
     stretch: Mutex<Option<(u64, super::stretch::Stretch)>>,
+    /// When the current seek began, and whether its first picture and its
+    /// exact frame reached the screen yet: logged for timing seeks.
+    seek_timing: Mutex<Option<SeekTiming>>,
+}
+
+struct SeekTiming {
+    serial: u64,
+    target_us: i64,
+    started: Instant,
+    first_shown: bool,
 }
 
 /// A poisoned lock only means another thread panicked mid-update; the data
@@ -227,6 +242,8 @@ impl Shared {
             audio_serial: AtomicU64::new(0),
             video_eof: AtomicBool::new(false),
             audio_eof: AtomicBool::new(false),
+            video_buffered_us: Arc::new(AtomicI64::new(i64::MAX)),
+            audio_buffered_us: Arc::new(AtomicI64::new(i64::MAX)),
             gpu: Mutex::default(),
             frames_shown: AtomicU64::new(0),
             frames_skipped: AtomicU64::new(0),
@@ -240,11 +257,19 @@ impl Shared {
                 rate: 1.0,
             }),
             stretch: Mutex::new(None),
+            seek_timing: Mutex::new(None),
         }
     }
 
     pub fn serial(&self) -> u64 {
         self.serial.load(Ordering::Acquire)
+    }
+
+    /// Up to where both video and audio are in memory, in microseconds.
+    pub fn buffered_us(&self) -> i64 {
+        self.video_buffered_us
+            .load(Ordering::Relaxed)
+            .min(self.audio_buffered_us.load(Ordering::Relaxed))
     }
 
     pub fn interrupted(&self) -> bool {
@@ -319,6 +344,12 @@ impl Shared {
         }
         clock.set(position_us);
         drop(clock);
+        *lock(&self.seek_timing) = Some(SeekTiming {
+            serial,
+            target_us: position_us,
+            started: Instant::now(),
+            first_shown: false,
+        });
         self.wake_workers();
         serial
     }
@@ -385,7 +416,33 @@ impl Shared {
         let current = queue.current.clone();
         drop(queue);
         self.video_space.notify_all();
+        if let Some(frame) = current.as_ref().filter(|f| f.serial == serial) {
+            self.note_seek_picture(frame);
+        }
         current
+    }
+
+    fn note_seek_picture(&self, frame: &VideoFrame) {
+        let mut timing = lock(&self.seek_timing);
+        let Some(seek) = timing.as_mut().filter(|t| t.serial == frame.serial) else {
+            return;
+        };
+        let elapsed = seek.started.elapsed();
+        if !seek.first_shown {
+            seek.first_shown = true;
+            log::debug!(
+                "seek to {:.1} s: first picture after {elapsed:.0?} (at {:.2} s)",
+                seek.target_us as f64 / 1e6,
+                frame.pts_us as f64 / 1e6
+            );
+        }
+        if !frame.preview {
+            log::debug!(
+                "seek to {:.1} s: exact frame after {elapsed:.0?}",
+                seek.target_us as f64 / 1e6
+            );
+            *timing = None;
+        }
     }
 
     /// How long until the next queued frame is due, so the surface can

@@ -124,6 +124,8 @@ impl VideoBackend for IcedVideoPlayerBackend {
             adaptive_manifests: true,
             // The pipeline adapts on its own and is pinned to one output size.
             manifest_variants: false,
+            // Seeking a pipeline that is still prerolling can stall it.
+            start_position: false,
         }
     }
 
