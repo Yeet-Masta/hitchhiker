@@ -38,6 +38,13 @@ struct ReadAhead {
     time_bases: Vec<ffmpeg_next::Rational>,
     /// Where [`ReadQueue::until_us`] is published for other threads.
     buffered: Option<Arc<std::sync::atomic::AtomicI64>>,
+    /// The flags FFmpeg's interrupt callback checks: the caller's (the
+    /// decoder is being closed) and a seek's.
+    interrupt: Option<Arc<std::sync::atomic::AtomicBool>>,
+    seek_abort: Arc<std::sync::atomic::AtomicBool>,
+    /// The input is FFmpeg's HLS demuxer, which must not read on after an
+    /// error (see `run`).
+    hls: bool,
 }
 
 /// A packet in memory.
@@ -73,6 +80,11 @@ struct ReadQueue {
     stop: bool,
     /// A seek waits for the context: start no new read until it is done.
     seek_pending: bool,
+    /// Per stream, the timestamp of the last packet queued (microseconds).
+    last_us: Vec<i64>,
+    /// After the reader moved the input back to recover from an error: per
+    /// stream, packets up to this timestamp are already queued and dropped.
+    skip_through: Option<Vec<i64>>,
 }
 
 impl ReadQueue {
@@ -113,6 +125,11 @@ impl ReadQueue {
 }
 
 impl ReadAhead {
+    /// The decoder's owner is closing it: its interrupt flag is set.
+    fn closing(&self) -> bool {
+        self.interrupt.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     fn publish(&self, queue: &ReadQueue) {
         if let Some(buffered) = &self.buffered {
             let until = if matches!(queue.end, Some(ffmpeg_next::Error::Eof)) { i64::MAX } else { queue.until_us };
@@ -128,7 +145,7 @@ impl ReadAhead {
                 while !queue.stop && (queue.bytes >= self.limit || queue.end.is_some() || queue.seek_pending) {
                     self.changed.wait(&mut queue);
                 }
-                if queue.stop { return; }
+                if queue.stop || self.closing() { return; }
             }
             // The context lock is held until the packet is queued: a seek,
             // which takes the same lock, then never sees a packet from
@@ -136,13 +153,51 @@ impl ReadAhead {
             let mut context = context.lock();
             let mut packet = ffmpeg_next::Packet::empty();
             let result = packet.read(&mut context);
+            // A read broken off by the interrupt callback can leave the
+            // demuxer unable to read on: FFmpeg 9.1's HLS demuxer then fails
+            // `av_assert0(v->input)` on the next read and aborts the whole
+            // process. And the error such a read returns is not always
+            // AVERROR_EXIT. So after an interrupted read, read nothing more:
+            // the decoder is closing, or a seek (which resets the demuxer)
+            // is about to start the reader again.
+            // The read may even have returned a packet: the HLS demuxer hands
+            // on what its sub-demuxer still had buffered. Closing means no
+            // read ever again; a seek's abort, none before the seek.
+            if self.closing() {
+                self.queue.lock().end = Some(ffmpeg_next::Error::Exit);
+                self.changed.notify_all();
+                return;
+            }
+            let interrupted = result.is_err() && self.seek_abort.load(std::sync::atomic::Ordering::Relaxed);
             let mut queue = self.queue.lock();
+            if interrupted {
+                queue.end = Some(ffmpeg_next::Error::Exit);
+                drop(queue);
+                drop(context);
+                self.changed.notify_all();
+                continue;
+            }
             match result {
                 Ok(..) => {
                     errors = 0;
                     let entry = Queued { packet, us: false };
-                    if let Some(t) = entry.pts_us(&self.time_bases) {
+                    let stream = entry.packet.stream();
+                    let pts = entry.pts_us(&self.time_bases);
+                    // Re-read after recovering from an error: already queued.
+                    if let Some(skip) = &mut queue.skip_through {
+                        let through = skip.get(stream).copied().unwrap_or(i64::MIN);
+                        if pts.is_some_and(|t| t <= through) {
+                            drop(queue);
+                            drop(context);
+                            continue;
+                        }
+                        if let Some(through) = skip.get_mut(stream) { *through = i64::MIN; }
+                        if skip.iter().all(|t| *t == i64::MIN) { queue.skip_through = None; }
+                    }
+                    if let Some(t) = pts {
                         queue.until_us = queue.until_us.max(t);
+                        if queue.last_us.len() <= stream { queue.last_us.resize(stream + 1, i64::MIN); }
+                        queue.last_us[stream] = queue.last_us[stream].max(t);
                     }
                     queue.bytes += entry.packet.size();
                     queue.packets.push_back(entry);
@@ -151,6 +206,21 @@ impl ReadAhead {
                     errors += 1;
                     if matches!(e, ffmpeg_next::Error::Eof | ffmpeg_next::Error::Exit) || errors > MAX_READ_ERRORS {
                         queue.end = Some(e);
+                    } else if self.hls {
+                        // A failed read (a dropped connection, say) can leave
+                        // FFmpeg 9.1's HLS demuxer in a state where the next
+                        // read fails `av_assert0(v->input)` and aborts the
+                        // process. A seek resets it: go back to the earliest
+                        // stream's last queued packet and drop what was
+                        // already queued as it comes again.
+                        let resume = queue.last_us.iter().copied().filter(|t| *t > i64::MIN).min();
+                        let target = resume.unwrap_or(0);
+                        log::warn!("reading the input failed ({e}); reopening it at {:.1} s", target as f64 / 1e6);
+                        let position = target.rescale((1, 1000000), rescale::TIME_BASE);
+                        match context.seek(position, ..position + 1) {
+                            Ok(()) => queue.skip_through = resume.map(|_| queue.last_us.clone()),
+                            Err(seek_error) => queue.end = Some(seek_error),
+                        }
                     }
                 },
             }
@@ -260,6 +330,8 @@ impl DecoderInterface for FfmpegDecoder {
                 queue.history_bytes = 0;
                 queue.end = None;
                 queue.seek_pending = false;
+                queue.last_us.clear();
+                queue.skip_through = None;
                 queue.until_us = timestamp_us;
                 reader.publish(&queue);
             }
@@ -751,13 +823,23 @@ impl FfmpegDecoder {
             }
         }
 
+        let hls = input_context.format().name() == "hls";
         let context = Arc::new(Mutex::new(input_context));
         let reader = options.read_ahead_bytes.filter(|bytes| *bytes > 0).map(|limit| {
             let time_bases = stream_state.iter().map(|state| ffmpeg_next::Rational::new(state.info.time_base.0, state.info.time_base.1)).collect();
             let buffered = options.buffered_until_us.clone();
             if let Some(buffered) = &buffered { buffered.store(0, std::sync::atomic::Ordering::Relaxed); }
             // The thread starts with the first read (see `start_reader`).
-            Arc::new(ReadAhead { queue: Mutex::default(), changed: Condvar::new(), limit, time_bases, buffered })
+            Arc::new(ReadAhead {
+                queue: Mutex::default(),
+                changed: Condvar::new(),
+                limit,
+                time_bases,
+                buffered,
+                interrupt: options.interrupt.clone(),
+                seek_abort: seek_abort.clone(),
+                hls,
+            })
         });
 
         Ok(Self {

@@ -169,14 +169,10 @@ impl<'a> Worker<'a> {
                 // connection so each range costs no new TLS handshake.
                 options.insert("request_size".to_owned(), HTTP_REQUEST_BYTES.to_string());
                 options.insert("multiple_requests".to_owned(), "1".to_owned());
-            } else {
-                // By default FFmpeg's HLS demuxer requests the next segment on
-                // a second connection while it reads the current one. A seek
-                // throws both away, and at 2160p the second download competes
-                // with the one the seek needs: one connection made far seeks
-                // show their first picture in about 0.2 s instead of 0.3-0.6 s.
-                options.insert("http_multiple".to_owned(), "0".to_owned());
             }
+            // Not `http_multiple=0` for HLS, though one connection made far
+            // seeks a little quicker: with it FFmpeg 9.1's HLS demuxer can
+            // fail `av_assert0(v->input)` and abort the process.
         }
 
         if input.max_height.is_some() || input.url.contains(".m3u8") {
