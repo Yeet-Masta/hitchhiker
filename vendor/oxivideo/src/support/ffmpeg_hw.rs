@@ -288,7 +288,21 @@ pub fn initialize_hwframes_context(encoder_ctx: *mut ffi::AVCodecContext, _frame
 
             if init_hwframes {
                 if dev.sw_formats.is_empty() && !(*encoder_ctx).codec.is_null() {
-                    dev.sw_formats = pix_formats_to_vec((*(*encoder_ctx).codec).pix_fmts);
+                    // `AVCodec.pix_fmts` is gone in FFmpeg 9; this call
+                    // (FFmpeg 7.1+) returns the same NONE-terminated list.
+                    let mut formats: *const std::ffi::c_void = std::ptr::null();
+                    let mut count = 0;
+                    let found = ffi::avcodec_get_supported_config(
+                        encoder_ctx,
+                        (*encoder_ctx).codec,
+                        ffi::AVCodecConfig::AV_CODEC_CONFIG_PIX_FORMAT,
+                        0,
+                        &mut formats,
+                        &mut count,
+                    );
+                    if found >= 0 {
+                        dev.sw_formats = pix_formats_to_vec(formats.cast());
+                    }
                     log::debug!("Setting codec formats: {:?}", dev.sw_formats);
                 }
 

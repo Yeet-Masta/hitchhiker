@@ -93,7 +93,7 @@ without mouse movement; the keyboard does not bring it back.
 Requirements:
 
 - Rust 1.88 or newer
-- FFmpeg 7 or 8 development files and libclang
+- FFmpeg 7.1 to 9.x development files and libclang
 - ALSA development files on Linux (sound output)
 
 ```sh

@@ -22,6 +22,8 @@ const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/201001
 /// heaviest stream offered (2160p60 runs at about 25 Mbit/s).
 const VIDEO_READ_AHEAD_BYTES: usize = 32 * 1024 * 1024;
 const AUDIO_READ_AHEAD_BYTES: usize = 1024 * 1024;
+/// Largest byte range asked for in one HTTP request (see `run`).
+const HTTP_REQUEST_BYTES: u64 = 10 * 1024 * 1024;
 /// Frames this much before a seek target are decoded but not shown.
 const SEEK_TOLERANCE_US: i64 = 20_000;
 
@@ -158,6 +160,18 @@ impl<'a> Worker<'a> {
                 ("rw_timeout", "20000000"),
             ] {
                 options.insert(key.to_owned(), value.to_owned());
+            }
+            if !input.url.contains(".m3u8") {
+                // YouTube's servers send the first few megabytes of a request
+                // at full speed, then slow it to about the stream's own
+                // bitrate. One open-ended request for a whole file therefore
+                // starts fast and falls behind further in, and for 1440p and
+                // 2160p (more than the throttled rate) the buffer runs dry.
+                // Asking for the file in 10 MiB ranges keeps every request
+                // inside the fast part; `multiple_requests` reuses the
+                // connection so each range costs no new TLS handshake.
+                options.insert("request_size".to_owned(), HTTP_REQUEST_BYTES.to_string());
+                options.insert("multiple_requests".to_owned(), "1".to_owned());
             }
         }
 
