@@ -22,6 +22,7 @@ mod descriptions;
 mod early;
 mod logger;
 mod options;
+mod perf;
 mod progress;
 mod settings;
 mod view;
@@ -83,11 +84,14 @@ fn main() -> iced::Result {
             std::process::exit(2);
         }
     };
+    // Still before any thread starts: this sets an environment variable,
+    // read when the window's renderer comes up.
+    early::choose_gpu(options.gpu_high_performance);
+    let settings = settings::Settings::load();
 
     // YouTube's config and player script, while the window comes up.
     early::start_connecting();
 
-    let settings = settings::Settings::load();
     let start_maximized = settings
         .scale
         .or(settings.screen_scale)

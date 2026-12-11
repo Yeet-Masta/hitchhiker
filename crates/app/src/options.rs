@@ -25,6 +25,9 @@ Usage: hitchhiker [OPTIONS]
   --dark, --light         Colour scheme for this run (default: as last left)
   --scale <factor>        Interface scale for this run, e.g. 1.5 (default:
                           as last set with Ctrl +/-, else fitted to the screen)
+  --gpu <screen|high>     Graphics card to draw on (default: screen, the one
+                          driving the display; high: the high-performance
+                          one, which on most laptops copies every frame across)
   -h, --help              Show this help
 
 Development aids:
@@ -37,6 +40,8 @@ Development aids:
   --hover <fraction>      With --watch: point at that place on the seek bar
   --menu <quality|subtitles|speed>  Open that player menu on the --watch video
   --replies               Open the replies of the first comment that has any
+  --autoscroll <px/s>     Scroll the page by itself from 6 s in, and log how
+                          smooth it was when the run ends (with --screenshot)
   --stream <n>            Start with the n-th quality option, best first
                           (default: 720p, or the nearest below it)";
 
@@ -65,6 +70,10 @@ pub struct Options {
     pub skin: Option<hh_ui::theme::Skin>,
     /// `--channel-view boxes|rows`: All subscriptions' layout, not saved.
     pub channel_rows: Option<bool>,
+    /// `--autoscroll <px/s>`: scroll the page by itself, timing each frame.
+    pub autoscroll: Option<f32>,
+    /// `--gpu high`: draw on the high-performance graphics card.
+    pub gpu_high_performance: bool,
     pub scale: Option<f32>,
     /// Applied to the `--watch` video once it is on screen.
     pub captions: bool,
@@ -97,6 +106,8 @@ impl Options {
             dark: None,
             skin: None,
             channel_rows: None,
+            autoscroll: None,
+            gpu_high_performance: false,
             scale: None,
             captions: false,
             fullscreen: false,
@@ -169,6 +180,22 @@ impl Options {
                     options.skin = Some(
                         hh_ui::theme::Skin::from_key(&value("--skin")?)
                             .ok_or("--skin expects classic or modern")?,
+                    );
+                }
+                "--gpu" => {
+                    options.gpu_high_performance = match value("--gpu")?.as_str() {
+                        "screen" => false,
+                        "high" => true,
+                        _ => return Err("--gpu expects screen or high".into()),
+                    };
+                }
+                "--autoscroll" => {
+                    options.autoscroll = Some(
+                        value("--autoscroll")?
+                            .parse::<f32>()
+                            .ok()
+                            .filter(|speed| *speed > 0.0)
+                            .ok_or("--autoscroll expects pixels per second")?,
                     );
                 }
                 "--channel-view" => {

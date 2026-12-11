@@ -67,6 +67,13 @@ pub fn shelf_videos(shelf: &Shelf) -> impl Iterator<Item = &VideoSummary> {
 
 impl App {
     pub fn view(&self) -> Element<'_, Message> {
+        let started = std::time::Instant::now();
+        let view = self.build();
+        crate::perf::view(started.elapsed());
+        view
+    }
+
+    fn build(&self) -> Element<'_, Message> {
         if self.fullscreen && matches!(self.route, Route::Watch(_)) {
             let page = match &self.watch {
                 Remote::Ready(page) => Some(page),

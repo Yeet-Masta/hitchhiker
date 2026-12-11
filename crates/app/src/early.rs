@@ -50,6 +50,24 @@ pub async fn connect() -> Result<Client, ApiError> {
     }
 }
 
+/// Has wgpu draw on the graphics card that drives the screen, unless
+/// `--gpu high` asks for the high-performance one or `WGPU_POWER_PREF` was
+/// set.
+///
+/// On a laptop with two graphics cards the screen usually hangs off the
+/// integrated one. Drawn on the discrete card, every frame is then copied
+/// across before it is shown: measured on a 120 Hz screen, frames came 25 to
+/// 33 ms apart while scrolling, against a steady 8.3 ms drawn on the
+/// integrated card. Where there is a single card both choices pick it.
+pub fn choose_gpu(high_performance: bool) {
+    if std::env::var_os("WGPU_POWER_PREF").is_some() {
+        return;
+    }
+    let preference = if high_performance { "high" } else { "low" };
+    // SAFETY: called before any other thread exists to read the environment.
+    unsafe { std::env::set_var("WGPU_POWER_PREF", preference) };
+}
+
 /// Has wgpu use Vulkan alone, where the Vulkan loader is installed and
 /// nobody chose otherwise with `WGPU_BACKEND`. Left to itself wgpu also
 /// brings up Direct3D 12 and OpenGL to compare adapters, which costs about

@@ -46,6 +46,9 @@ const PREFETCH_KEPT: usize = 24;
 const VOLUME_STEP: f64 = 0.05;
 /// How long the fullscreen controls stay after the mouse last moved.
 const CONTROLS_LINGER: Duration = Duration::from_secs(3);
+/// `--autoscroll`: how often the page moves, and from when.
+const AUTOSCROLL_TICK: Duration = Duration::from_millis(16);
+const AUTOSCROLL_FROM: Duration = Duration::from_secs(6);
 /// How much one Ctrl +/- press changes the interface scale.
 const ZOOM_STEP: f32 = 0.1;
 
@@ -115,6 +118,10 @@ pub enum Message {
     /// Logical size of the screen the window opened on.
     MonitorSize(iced::window::Id, Option<iced::Size>),
     FitWindow(iced::window::Id, iced::Size),
+    /// `--autoscroll`: move the page on a little.
+    AutoScroll,
+    /// `HH_PERF`: a frame was drawn.
+    Frame(Instant),
     Zoom(Zoom),
 
     HomeLoaded(Result<HomePage, ApiError>),
@@ -497,6 +504,10 @@ impl App {
             settings.channel_rows = rows;
         }
         let cache_limits = settings.cache_limits();
+        crate::perf::enable_from_env();
+        if options.autoscroll.is_some() {
+            crate::perf::enable();
+        }
         let mut player = hh_player::default_backend();
         player.set_muted(options.mute);
         if let Some(speed) = options.speed {
@@ -637,11 +648,55 @@ impl App {
         if matches!(self.route, Route::Watch(_)) || self.options.screenshot.is_some() {
             subscriptions.push(iced::time::every(hh_player::TICK_INTERVAL).map(|_| Message::Tick));
         }
+        if self.options.autoscroll.is_some() {
+            subscriptions.push(iced::time::every(AUTOSCROLL_TICK).map(|_| Message::AutoScroll));
+        }
+        if crate::perf::enabled() {
+            subscriptions.push(iced::window::frames().map(Message::Frame));
+        }
         Subscription::batch(subscriptions)
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        if !crate::perf::enabled() {
+            return self.handle(message);
+        }
+        let kind = match &message {
+            Message::PageScrolled(_) => "PageScrolled",
+            Message::ImageLoaded(..) => "ImageLoaded",
+            Message::ChannelDescriptionLoaded(..) => "ChannelDescriptionLoaded",
+            Message::Frame(_) => "Frame",
+            Message::Tick => "Tick",
+            _ => "other",
+        };
+        let started = Instant::now();
+        let task = self.handle(message);
+        crate::perf::update(kind, started.elapsed());
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Frame(at) => {
+                crate::perf::frame(at);
+                Task::none()
+            }
+            Message::AutoScroll => {
+                let Some(speed) = self.options.autoscroll else {
+                    return Task::none();
+                };
+                // From when the page has had time to load.
+                if self.started.elapsed() < AUTOSCROLL_FROM {
+                    return Task::none();
+                }
+                operation::scroll_by(
+                    PAGE_SCROLL_ID,
+                    scrollable::AbsoluteOffset {
+                        x: 0.0,
+                        y: speed * AUTOSCROLL_TICK.as_secs_f32(),
+                    },
+                )
+            }
             Message::Connected(Ok(client)) => {
                 self.client = Remote::Ready(client.clone());
                 // The window-opened event can fire before anyone listens.
@@ -2211,10 +2266,12 @@ impl App {
                     }
                 }
                 self.persist();
+                crate::perf::report();
                 iced::exit()
             }
             Message::CloseRequested => {
                 self.persist();
+                crate::perf::report();
                 iced::exit()
             }
         }

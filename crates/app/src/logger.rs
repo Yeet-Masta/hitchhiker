@@ -34,6 +34,8 @@ impl Logger {
             || target.starts_with("hh_")
             || target.starts_with("hitchhiker")
             || target == "panic"
+            // Once, at start: which graphics adapter and present mode.
+            || target.starts_with("iced_wgpu")
     }
 }
 
