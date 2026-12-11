@@ -9,7 +9,7 @@
 
 use serde_json::Value;
 
-use crate::model::{Shelf, VideoSummary};
+use crate::model::{ChannelSummary, Shelf, VideoSummary};
 use crate::text;
 
 /// Text as YouTube stores it: plain, or split into runs.
@@ -158,6 +158,169 @@ fn collect(value: &Value, out: &mut Vec<VideoSummary>) {
         Value::Array(items) => items.iter().for_each(|item| collect(item, out)),
         _ => {}
     }
+}
+
+/// The channels the account subscribes to, as the subscriptions page lists
+/// them: a tab per channel after "All", most recently active first. A tab
+/// names its channel only inside its `params`, a base64 protobuf.
+pub(crate) fn subscribed_channels(page: &Value) -> Vec<ChannelSummary> {
+    let Some(tabs) = find_key(page, "tvSecondaryNavRenderer")
+        .and_then(|nav| nav.pointer("/sections/0/tvSecondaryNavSectionRenderer/tabs"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut channels: Vec<ChannelSummary> = Vec::new();
+    for tab in tabs {
+        let Some(tab) = tab.get("tabRenderer") else {
+            continue;
+        };
+        let Some(id) = tab
+            .pointer("/endpoint/browseEndpoint/params")
+            .and_then(Value::as_str)
+            .and_then(channel_in_params)
+        else {
+            continue;
+        };
+        if channels.iter().any(|c| c.id == id) {
+            continue;
+        }
+        let name = tab
+            .get("title")
+            .and_then(|t| t.as_str().map(str::to_owned).or_else(|| text_of(t)))
+            .unwrap_or_default();
+        let avatar_url = tab
+            .pointer("/thumbnail/thumbnails")
+            .and_then(Value::as_array)
+            .and_then(|all| all.last())
+            .and_then(|t| t.get("url"))
+            .and_then(Value::as_str)
+            .map(|url| match url.strip_prefix("//") {
+                Some(rest) => format!("https://{rest}"),
+                None => url.to_owned(),
+            });
+        channels.push(ChannelSummary {
+            handle: None,
+            id,
+            name,
+            avatar_url,
+            subscribers: None,
+        });
+    }
+    channels
+}
+
+/// The channel tiles of a TV page (the account's channel list), in order:
+/// each one's id, name, handle, subscriber count and picture.
+pub(crate) fn channel_tiles(page: &Value) -> Vec<ChannelSummary> {
+    fn find(value: &Value, out: &mut Vec<ChannelSummary>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(tile) = map.get("tileRenderer") {
+                    out.extend(channel_tile(tile).filter(|c| !out.iter().any(|o| o.id == c.id)));
+                    return;
+                }
+                map.values().for_each(|child| find(child, out));
+            }
+            Value::Array(items) => items.iter().for_each(|item| find(item, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    find(page, &mut out);
+    out
+}
+
+fn channel_tile(tile: &Value) -> Option<ChannelSummary> {
+    if tile.get("contentType").and_then(Value::as_str) != Some("TILE_CONTENT_TYPE_CHANNEL") {
+        return None;
+    }
+    let id = tile
+        .pointer("/onSelectCommand/browseEndpoint/browseId")
+        .or_else(|| tile.get("contentId"))
+        .and_then(Value::as_str)
+        .filter(|id| id.starts_with("UC"))?
+        .to_owned();
+    let metadata = tile.pointer("/metadata/tileMetadataRenderer")?;
+    let name = metadata.get("title").and_then(text_of)?;
+    let lines: Vec<String> = metadata
+        .get("lines")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|line| line.pointer("/lineRenderer/items"))
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|item| item.pointer("/lineItemRenderer/text").and_then(text_of))
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty() && t != "•")
+        .collect();
+    let avatar_url = tile
+        .pointer("/header/tileHeaderRenderer/thumbnail/thumbnails")
+        .and_then(Value::as_array)
+        .and_then(|all| all.last())
+        .and_then(|t| t.get("url"))
+        .and_then(Value::as_str)
+        .map(|url| match url.strip_prefix("//") {
+            Some(rest) => format!("https://{rest}"),
+            None => url.to_owned(),
+        });
+    Some(ChannelSummary {
+        id,
+        name,
+        handle: lines.iter().find(|l| l.starts_with('@')).cloned(),
+        avatar_url,
+        subscribers: lines.iter().find(|l| l.contains("subscriber")).cloned(),
+    })
+}
+
+/// The first value under `key` anywhere in `value`.
+fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(map) => map
+            .get(key)
+            .or_else(|| map.values().find_map(|child| find_key(child, key))),
+        Value::Array(items) => items.iter().find_map(|item| find_key(item, key)),
+        _ => None,
+    }
+}
+
+/// The channel id (`UC` and 22 more) inside a tab's URL-escaped base64
+/// `params`.
+fn channel_in_params(params: &str) -> Option<String> {
+    let params = params.replace("%3D", "=").replace("%3d", "=");
+    let bytes = base64_decode(&params)?;
+    bytes.windows(24).find_map(|w| {
+        let ok = w.starts_with(b"UC")
+            && w[2..]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_');
+        ok.then(|| String::from_utf8_lossy(w).into_owned())
+    })
+}
+
+/// Standard or URL-safe base64, padding optional.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut bits, mut count) = (0u32, 0u32);
+    for c in text.bytes().take_while(|&c| c != b'=') {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
+            bits &= (1 << count) - 1;
+        }
+    }
+    Some(out)
 }
 
 /// The videos of a TV browse page (subscriptions, history), in order.
@@ -362,6 +525,57 @@ mod tests {
             ] } }
         ] } });
         assert_eq!(next_page(&subscriptions).as_deref(), Some("all"));
+    }
+
+    #[test]
+    fn reads_the_subscribed_channels_from_the_tabs() {
+        let page = json!({ "tvSecondaryNavRenderer": { "sections": [
+            { "tvSecondaryNavSectionRenderer": { "tabs": [
+                { "tabRenderer": { "title": "All", "endpoint": { "browseEndpoint": { "browseId": "FEsubscriptions" } } } },
+                { "tabRenderer": {
+                    "title": "Ephemeral Rift",
+                    "endpoint": { "browseEndpoint": { "params": "igMaChhVQ2hSVi1zQ2w1Rm1hNHFtX2hGcERLQlE%3D" } },
+                    "thumbnail": { "thumbnails": [
+                        { "url": "//yt3.example/a=s48" }, { "url": "//yt3.example/a=s176" }
+                    ] }
+                } }
+            ] } }
+        ] } });
+        let channels = subscribed_channels(&page);
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].id, "UChRV-sCl5Fma4qm_hFpDKBQ");
+        assert_eq!(channels[0].name, "Ephemeral Rift");
+        assert_eq!(channels[0].avatar_url.as_deref(), Some("https://yt3.example/a=s176"));
+    }
+
+    #[test]
+    fn reads_a_channel_tile() {
+        let page = json!({ "items": [
+            { "tileRenderer": {
+                "contentType": "TILE_CONTENT_TYPE_CHANNEL",
+                "contentId": "UCOWvWMl5PJthijBZ_-lZG1Q",
+                "header": { "tileHeaderRenderer": { "thumbnail": { "thumbnails": [
+                    { "url": "//yt3.example/a=s88" }, { "url": "//yt3.example/a=s176" }
+                ] } } },
+                "metadata": { "tileMetadataRenderer": {
+                    "title": { "simpleText": "3D gif dubstep" },
+                    "lines": [
+                        { "lineRenderer": { "items": [{ "lineItemRenderer": { "text": { "simpleText": "@3Dgifdubstep" } } }] } },
+                        { "lineRenderer": { "items": [{ "lineItemRenderer": { "text": { "simpleText": "40.4K subscribers" } } }] } }
+                    ]
+                } },
+                "onSelectCommand": { "browseEndpoint": { "browseId": "UCOWvWMl5PJthijBZ_-lZG1Q" } }
+            } },
+            tile("TILE_CONTENT_TYPE_VIDEO", "aaaaaaaaaaa")
+        ] });
+        let channels = channel_tiles(&page);
+        assert_eq!(channels.len(), 1);
+        let c = &channels[0];
+        assert_eq!(c.id, "UCOWvWMl5PJthijBZ_-lZG1Q");
+        assert_eq!(c.name, "3D gif dubstep");
+        assert_eq!(c.handle.as_deref(), Some("@3Dgifdubstep"));
+        assert_eq!(c.subscribers.as_deref(), Some("40.4K subscribers"));
+        assert_eq!(c.avatar_url.as_deref(), Some("https://yt3.example/a=s176"));
     }
 
     #[test]

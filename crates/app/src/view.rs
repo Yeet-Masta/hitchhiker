@@ -45,6 +45,11 @@ const PAGE_TOP: f32 = 14.0;
 /// A card's heading (`hh_ui::section_title`) and the gap under it.
 const HEADING_HEIGHT: f32 = 20.0;
 const HEADING_GAP: f32 = 12.0;
+/// The All subscriptions page as rows: a row's picture, and the room each
+/// row takes (picture and gap). Fixed, so which rows are on screen follows
+/// from the scroll position.
+const CHANNEL_ROW_AVATAR: f32 = 96.0;
+const CHANNEL_ROW_PITCH: f32 = CHANNEL_ROW_AVATAR + 24.0;
 /// Vertical gap between rows of grid lockups.
 const ROW_GAP: f32 = 15.0;
 /// Topics in the guide's "Best of" section. Each one runs a search.
@@ -117,6 +122,7 @@ impl App {
                 Route::Playlist(_) => self.playlist_page(),
                 Route::Subscriptions => self.feed_page("Subscriptions"),
                 Route::History => self.feed_page("Watch History"),
+                Route::SubscribedChannels => self.subscribed_channels_page(),
                 Route::SignIn => self.sign_in_page(),
                 Route::Settings => self.settings_page(),
             },
@@ -256,7 +262,10 @@ impl App {
                 GuideItem {
                     icon: theme::is_modern().then_some(Icon::Subscriptions),
                     label: "My Subscriptions",
-                    selected: self.route == Route::Subscriptions,
+                    selected: matches!(
+                        self.route,
+                        Route::Subscriptions | Route::SubscribedChannels
+                    ),
                     on_press: Some(Message::Navigate(Route::Subscriptions)),
                 },
                 GuideItem {
@@ -1410,8 +1419,20 @@ impl App {
                     hh_ui::notice("Nothing here yet.", None)
                 }
                 Remote::Ready(page) => {
+                    let mut heading = row![hh_ui::section_title(title), space().width(Length::Fill)]
+                        .align_y(iced::Alignment::Center);
+                    // Top right of the subscriptions: every channel, to
+                    // look through or unsubscribe from.
+                    if self.route == Route::Subscriptions {
+                        heading = heading.push(
+                            button(text("All subscriptions").size(11).font(theme::FONT_BOLD))
+                                .padding(Padding::from([2, 10]))
+                                .style(theme::button_default)
+                                .on_press(Message::Navigate(Route::SubscribedChannels)),
+                        );
+                    }
                     let mut content = column![
-                        container(hh_ui::section_title(title)).height(HEADING_HEIGHT),
+                        container(heading).height(HEADING_HEIGHT).center_y(HEADING_HEIGHT),
                         self.video_grid(&page.videos, CARD_GRID_TOP)
                     ]
                     .spacing(HEADING_GAP);
@@ -1423,6 +1444,224 @@ impl App {
             }
         };
         self.padded(self.browse_width(), content)
+    }
+
+    /// Every channel the account subscribes to, A to Z: each one's picture
+    /// and name (opening the channel) over its Subscribe button, which
+    /// unsubscribes and, pressed again, subscribes once more.
+    // The heading buttons are sized to fit the 20px heading row, which the
+    // grids under it count on.
+    fn subscribed_channels_page(&self) -> Element<'_, Message> {
+        const TITLE: &str = "All subscriptions";
+        let content: Element<'_, Message> = if !self.signed_in {
+            hh_ui::card(
+                column![
+                    hh_ui::section_title(TITLE),
+                    text("Sign in to see this.").size(13).color(theme::text_muted()),
+                    button(text("Sign in").size(11).font(theme::FONT_BOLD))
+                        .padding(Padding::from([7, 10]))
+                        .style(theme::button_primary)
+                        .on_press(Message::Navigate(Route::SignIn)),
+                ]
+                .spacing(12),
+            )
+        } else {
+            match &self.subscribed_channels {
+                Remote::Idle | Remote::Loading => hh_ui::notice("Loading\u{2026}", None),
+                Remote::Failed(error) => failure("Your subscriptions could not be loaded", error),
+                Remote::Ready(channels) if channels.is_empty() => {
+                    hh_ui::notice("You are not subscribed to any channels yet.", None)
+                }
+                Remote::Ready(channels) => {
+                    let heading = row![
+                        hh_ui::section_title(TITLE),
+                        text(format!("{} channels", channels.len()))
+                            .size(12)
+                            .color(theme::text_muted()),
+                        space().width(Length::Fill),
+                        button(text("Back to videos").size(11).font(theme::FONT_BOLD))
+                            .padding(Padding::from([2, 10]))
+                            .style(theme::button_default)
+                            .on_press(Message::Navigate(Route::Subscriptions)),
+                    ]
+                    .spacing(10)
+                    .align_y(iced::Alignment::Center);
+                    let mut content = column![
+                        container(heading).height(HEADING_HEIGHT).center_y(HEADING_HEIGHT)
+                    ]
+                    .spacing(HEADING_GAP);
+                    if let Some(notice) = &self.account_notice {
+                        content = content
+                            .push(text(notice.as_str()).size(12).color(theme::text_muted()));
+                    }
+                    hh_ui::card(content.push(if self.settings.channel_rows {
+                        self.channel_rows(channels)
+                    } else {
+                        self.channel_grid(channels)
+                    }))
+                }
+            }
+        };
+        self.padded(self.browse_width(), content)
+    }
+
+    /// The rows of the All subscriptions page on or near the screen, by
+    /// index into its channels.
+    pub(crate) fn visible_channel_rows(&self, count: usize) -> std::ops::Range<usize> {
+        let (from, to) = self.band();
+        let row = |y: f32| ((y - CARD_GRID_TOP) / CHANNEL_ROW_PITCH).max(0.0) as usize;
+        row(from).min(count)..(row(to) + 1).min(count)
+    }
+
+    /// One channel per row, as YouTube's own channel list lays them out:
+    /// the picture, then the name, handle, subscriber count and the start
+    /// of the description, then the Subscribe button at the far end.
+    fn channel_rows<'a>(&'a self, channels: &'a [ChannelSummary]) -> Element<'a, Message> {
+        const AVATAR: f32 = CHANNEL_ROW_AVATAR;
+        // Round pictures in the modern look, as FreeTube draws them.
+        let corner = if theme::is_modern() { AVATAR / 2.0 } else { 0.0 };
+        let mut list = column![].spacing(CHANNEL_ROW_PITCH - AVATAR);
+        for channel in channels {
+            let open = Message::Navigate(Route::Channel(channel.id.clone()));
+            let avatar: Element<'_, Message> = match channel
+                .avatar_url
+                .as_deref()
+                .and_then(|url| self.image(url))
+            {
+                Some(handle) => iced::widget::image(handle.clone())
+                    .width(AVATAR)
+                    .height(AVATAR)
+                    .border_radius(corner)
+                    .into(),
+                None => container(space())
+                    .width(AVATAR)
+                    .height(AVATAR)
+                    .style(move |theme: &iced::Theme| {
+                        let mut style = theme::fill(theme::thumb_placeholder())(theme);
+                        style.border = iced::border::rounded(corner);
+                        style
+                    })
+                    .into(),
+            };
+            let avatar = button(avatar)
+                .padding(0)
+                .style(theme::button_bare(theme::link()))
+                .on_press(open.clone());
+            let name = button(
+                text(channel.name.as_str())
+                    .size(17)
+                    .font(theme::FONT_MEDIUM)
+                    .color(theme::link())
+                    .wrapping(iced::widget::text::Wrapping::None),
+            )
+            .padding(0)
+            .style(theme::button_bare(theme::link()))
+            .on_press(open);
+            let meta: Vec<&str> = [channel.handle.as_deref(), channel.subscribers.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect();
+            let mut details = column![name].spacing(5);
+            if !meta.is_empty() {
+                details = details.push(
+                    text(meta.join(" \u{2022} "))
+                        .size(12)
+                        .color(theme::text_muted())
+                        .wrapping(iced::widget::text::Wrapping::None),
+                );
+            }
+            if let Some(Some(description)) = self.channel_descriptions.get(&channel.id) {
+                // Two lines of it, as the list shows.
+                details = details.push(
+                    container(text(description.as_str()).size(12).color(theme::text_muted()))
+                        .height(34)
+                        .clip(true),
+                );
+            }
+            list = list.push(
+                row![
+                    avatar,
+                    container(details).width(Length::Fill).clip(true),
+                    watch::subscribe_button(
+                        None,
+                        self.subscribed.contains(&channel.id),
+                        Message::SubscribePressed(channel.id.clone()),
+                    ),
+                ]
+                .spacing(20)
+                .height(AVATAR)
+                .align_y(iced::Alignment::Center),
+            );
+        }
+        list.into()
+    }
+
+    /// Channels in rows as wide as the page allows.
+    fn channel_grid<'a>(&'a self, channels: &'a [ChannelSummary]) -> Element<'a, Message> {
+        const AVATAR: f32 = 88.0;
+        const TILE: f32 = 150.0;
+        let room = self.grid_room().max(TILE);
+        let columns = (((room + theme::GAP) / (TILE + theme::GAP)).floor() as usize).max(1);
+        let width = (room - (columns - 1) as f32 * theme::GAP) / columns as f32;
+        // Round pictures in the modern look, as FreeTube draws them.
+        let corner = if theme::is_modern() { AVATAR / 2.0 } else { 0.0 };
+
+        let tile = |channel: &'a ChannelSummary| -> Element<'a, Message> {
+            let avatar: Element<'a, Message> = match channel
+                .avatar_url
+                .as_deref()
+                .and_then(|url| self.image(url))
+            {
+                Some(handle) => iced::widget::image(handle.clone())
+                    .width(AVATAR)
+                    .height(AVATAR)
+                    .border_radius(corner)
+                    .into(),
+                None => container(space())
+                    .width(AVATAR)
+                    .height(AVATAR)
+                    .style(move |theme: &iced::Theme| {
+                        let mut style = theme::fill(theme::thumb_placeholder())(theme);
+                        style.border = iced::border::rounded(corner);
+                        style
+                    })
+                    .into(),
+            };
+            let name = container(
+                text(channel.name.as_str())
+                    .size(13)
+                    .font(theme::FONT_MEDIUM)
+                    .color(theme::link())
+                    .center()
+                    // One line, so every button in a row sits level.
+                    .wrapping(iced::widget::text::Wrapping::None),
+            )
+            .width(width)
+            .center_x(width)
+            .clip(true);
+            let open = button(column![container(avatar).center_x(width), name].spacing(8))
+                .padding(0)
+                .style(theme::button_bare(theme::link()))
+                .on_press(Message::Navigate(Route::Channel(channel.id.clone())));
+            column![
+                open,
+                container(watch::subscribe_button(
+                    None,
+                    self.subscribed.contains(&channel.id),
+                    Message::SubscribePressed(channel.id.clone()),
+                ))
+                .center_x(width),
+            ]
+            .spacing(6)
+            .width(width)
+            .into()
+        };
+
+        let mut grid = column![].spacing(24);
+        for chunk in channels.chunks(columns) {
+            grid = grid.push(row(chunk.iter().map(tile)).spacing(theme::GAP));
+        }
+        grid.into()
     }
 
     // --------------------------------------------------------- settings
@@ -1482,6 +1721,12 @@ impl App {
         .spacing(8)
         .align_y(iced::Center);
 
+        let channel_view = row![
+            choice("Boxes", !self.settings.channel_rows, Message::SetChannelRows(false)),
+            choice("Rows", self.settings.channel_rows, Message::SetChannelRows(true)),
+        ]
+        .spacing(8);
+
         let wanted = self.settings.quality.unwrap_or(crate::settings::DEFAULT_QUALITY);
         let mut qualities = row![].spacing(8);
         for height in crate::settings::QUALITIES {
@@ -1511,6 +1756,11 @@ impl App {
             ),
             group("Theme", "Colour scheme for either look.", scheme),
             group("Interface size", "Also Ctrl+plus and Ctrl+minus.", size),
+            group(
+                "Subscribed channels",
+                "How All subscriptions shows your channels: boxes in a grid, or one row each with the handle, subscriber count and description.",
+                channel_view,
+            ),
             group(
                 "Playback",
                 "What happens when a video ends. A playlist always goes on to its next video.",

@@ -153,6 +153,8 @@ pub(crate) enum HomeNext {
 pub struct ChannelSummary {
     pub id: String,
     pub name: String,
+    /// `@handle`, where the page gives one.
+    pub handle: Option<String>,
     pub avatar_url: Option<String>,
     /// Display text, e.g. `"1.26M subscribers"`.
     pub subscribers: Option<String>,

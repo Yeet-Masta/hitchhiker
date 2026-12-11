@@ -204,6 +204,14 @@ fn unboxed(url: &str) -> String {
 }
 
 /// The channel art across the top of a channel page.
+/// The description shown in a channel page's header.
+pub(crate) fn description_preview(response: &Value) -> Option<String> {
+    find(response, "descriptionPreviewViewModel")?
+        .pointer("/description/content")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
 pub(crate) fn channel_banner(response: &Value) -> Option<String> {
     let header = find(response, "pageHeaderViewModel")?;
     widest(find(header, "imageBannerViewModel")?.pointer("/image/sources")?)

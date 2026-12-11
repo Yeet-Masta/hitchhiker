@@ -13,6 +13,10 @@ Usage: hitchhiker [OPTIONS]
   --tab <videos|playlists|about>  With --channel: open that tab
   --playlist <playlist id> Start on a playlist's page
   --recommended           Start on the recommended feed
+  --subscriptions         Start on the subscriptions (signed in)
+  --history               Start on the watch history (signed in)
+  --all-subscriptions     Start on the subscribed channels (signed in)
+  --channel-view <boxes|rows>  Their layout for this run (default: as set)
   --sign-in               Start on the sign-in page
   --watch <video id>      Start on the watch page of a video (id or URL)
   --at <seconds>          With --watch: start playback at this position
@@ -59,6 +63,8 @@ pub struct Options {
     pub dark: Option<bool>,
     /// `--skin classic|modern`: this run's look, not saved.
     pub skin: Option<hh_ui::theme::Skin>,
+    /// `--channel-view boxes|rows`: All subscriptions' layout, not saved.
+    pub channel_rows: Option<bool>,
     pub scale: Option<f32>,
     /// Applied to the `--watch` video once it is on screen.
     pub captions: bool,
@@ -90,6 +96,7 @@ impl Options {
             stream: None,
             dark: None,
             skin: None,
+            channel_rows: None,
             scale: None,
             captions: false,
             fullscreen: false,
@@ -149,6 +156,9 @@ impl Options {
                     };
                 }
                 "--recommended" => options.start = Route::Recommended,
+                "--subscriptions" => options.start = Route::Subscriptions,
+                "--history" => options.start = Route::History,
+                "--all-subscriptions" => options.start = Route::SubscribedChannels,
                 "--sign-in" => options.start = Route::SignIn,
                 "--replies" => options.replies = true,
                 "--play" => options.play = true,
@@ -160,6 +170,13 @@ impl Options {
                         hh_ui::theme::Skin::from_key(&value("--skin")?)
                             .ok_or("--skin expects classic or modern")?,
                     );
+                }
+                "--channel-view" => {
+                    options.channel_rows = Some(match value("--channel-view")?.as_str() {
+                        "rows" => true,
+                        "boxes" => false,
+                        _ => return Err("--channel-view expects boxes or rows".into()),
+                    });
                 }
                 "--settings" => options.start = Route::Settings,
                 "--light" => options.dark = Some(false),

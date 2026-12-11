@@ -677,6 +677,7 @@ impl Client {
                 YTNode::Channel(c) => {
                     let Some(id) = c.id.and_then(non_empty) else { continue };
                     page.channels.push(ChannelSummary {
+                        handle: None,
                         id,
                         name: c.title,
                         avatar_url: avatar(c.thumbnail.thumbnails.iter().map(|t| (t.width, &t.url))),
@@ -688,6 +689,7 @@ impl Client {
                     });
                 }
                 YTNode::ChannelCard(c) if !c.id.is_empty() => page.channels.push(ChannelSummary {
+                    handle: None,
                     id: c.id,
                     name: c.title,
                     avatar_url: avatar(c.avatar.thumbnails.iter().map(|t| (t.width, &t.url))),
@@ -744,6 +746,7 @@ impl Client {
         );
         let channel = channel?;
         let mut channel = ChannelSummary {
+            handle: None,
             id: channel_id.to_owned(),
             name: channel.name,
             avatar_url: channel.image,
@@ -804,6 +807,23 @@ impl Client {
             .await?;
         extras::channel_about(&raw)
             .ok_or_else(|| ApiError::Upstream("the About tab came back empty".to_owned()))
+    }
+
+    /// A channel's description, or `None` if it has none. Read from its
+    /// Community tab, the smallest page whose header carries it (about a
+    /// sixth of its home page).
+    pub async fn channel_description(&self, channel_id: &str) -> Result<Option<String>> {
+        let raw = self
+            .browse(serde_json::json!({ "browseId": channel_id, "params": COMMUNITY_TAB }))
+            .await?;
+        let description = raw
+            .pointer("/metadata/channelMetadataRenderer/description")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| extras::description_preview(&raw));
+        Ok(description
+            .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|d| !d.is_empty()))
     }
 
     /// A playlist's details and first videos.
@@ -946,6 +966,25 @@ impl Client {
     /// [`Client::more_account_videos`].
     pub async fn subscriptions(&self) -> Result<VideoPage> {
         self.account_videos("FEsubscriptions").await
+    }
+
+    /// Every channel the account subscribes to, A to Z, with its picture,
+    /// handle and subscriber count.
+    pub async fn subscribed_channels(&self) -> Result<Vec<ChannelSummary>> {
+        // The TV client's channel list; failing that, the subscriptions
+        // page's tabs, which name each channel and show its picture only.
+        let mut channels = match self.account_page("FEchannels").await {
+            Ok(page) => tv::channel_tiles(&page),
+            Err(e) => {
+                log::warn!("the account's channel list failed ({e}); reading its subscriptions");
+                Vec::new()
+            }
+        };
+        if channels.is_empty() {
+            channels = tv::subscribed_channels(&self.account_page("FEsubscriptions").await?);
+        }
+        channels.sort_by_cached_key(|channel| channel.name.to_lowercase());
+        Ok(channels)
     }
 
     /// The account's watch history, most recent first; more with
@@ -1272,6 +1311,7 @@ impl Client {
         // looking the channel up instead takes a second or more.
         let channel = match extras.owner.take() {
             Some(owner) if owner.avatar.is_some() => ChannelSummary {
+                handle: None,
                 id: details.channel_id.clone(),
                 name: details.author.clone(),
                 avatar_url: owner.avatar,
@@ -1724,6 +1764,7 @@ impl Client {
             }
         };
         ChannelSummary {
+            handle: None,
             id: id.to_owned(),
             name: name.to_owned(),
             avatar_url: extra.as_ref().and_then(|c| c.image.clone()),
@@ -1796,6 +1837,8 @@ fn channel_videos(
 
 /// The tabs of a channel page, as `browse` parameters.
 const VIDEOS_TAB: &str = "EgZ2aWRlb3PyBgQKAjoA";
+/// `params` of a channel's Community tab.
+const COMMUNITY_TAB: &str = "Egljb21tdW5pdHnyBgQKAkoA";
 const PLAYLISTS_TAB: &str = "EglwbGF5bGlzdHPyBgQKAkIA";
 
 fn playlist_videos(

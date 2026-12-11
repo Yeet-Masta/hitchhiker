@@ -41,6 +41,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(e) => println!("{name} FAILED: {e}"),
         }
     }
+    match client.subscribed_channels().await {
+        Ok(channels) => {
+            println!("subscribed channels: {}", channels.len());
+            for c in channels.iter().take(3) {
+                println!("  {} | {:?} | {:?} | {}", c.name, c.handle, c.subscribers, c.avatar_url.is_some());
+            }
+            for c in channels.iter().take(3) {
+                println!("  description of {}: {:?}", c.name, client.channel_description(&c.id).await);
+            }
+        }
+        Err(e) => println!("subscribed channels FAILED: {e}"),
+    }
     // The recommended feed, read deep: it should stay the account's.
     match client.feed().await {
         Ok(mut page) => {

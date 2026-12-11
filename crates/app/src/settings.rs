@@ -36,6 +36,9 @@ pub struct Settings {
     /// The resolution videos start at (the tallest offered that is not
     /// taller); `None` until one was picked, which means `DEFAULT_QUALITY`.
     pub quality: Option<u32>,
+    /// The All subscriptions page as rows (picture, name, handle,
+    /// subscribers, description) instead of boxes.
+    pub channel_rows: bool,
 }
 
 /// The resolution videos start at until the user picks one.
@@ -93,6 +96,7 @@ impl Settings {
                 ("sponsorblock", value) => settings.sponsorblock = value == "true",
                 ("dearrow", value) => settings.dearrow = value == "true",
                 ("autoplay", value) => settings.autoplay = value == "true",
+                ("channel_view", value) => settings.channel_rows = value == "rows",
                 ("sponsorblock_categories", value) => {
                     settings.sponsorblock_categories = value
                         .split(',')
@@ -151,6 +155,9 @@ impl Settings {
         if let Some(quality) = self.quality {
             text.push_str(&format!("quality={quality}
 "));
+        }
+        if self.channel_rows {
+            text.push_str("channel_view=rows\n");
         }
         if let Some(volume) = self.volume {
             text.push_str(&format!("volume={volume:.2}\n"));

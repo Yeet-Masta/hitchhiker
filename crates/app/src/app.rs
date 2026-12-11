@@ -8,7 +8,7 @@ use iced::{Subscription, Task};
 
 use hh_api::{
     ApiError, CaptionTrack, Captions, ChannelAbout, ChannelPage, ChatBatch, ChatMessage, Client, Comment,
-    CommentsPage, FeedPage, HomePage, PlaylistPage, PlaylistsPage, SearchOptions, SignInCode, Storyboard, StreamKind, StreamOption, VideoPage, VideoSummary,
+    ChannelSummary, CommentsPage, FeedPage, HomePage, PlaylistPage, PlaylistsPage, SearchOptions, SignInCode, Storyboard, StreamKind, StreamOption, VideoPage, VideoSummary,
     WatchPage,
 };
 use hh_player::{
@@ -72,6 +72,8 @@ pub enum Route {
     Playlist(String),
     /// The signed-in account's feeds.
     Subscriptions,
+    /// Every channel the account subscribes to.
+    SubscribedChannels,
     History,
     SignIn,
     /// The look, theme and size choices.
@@ -136,6 +138,7 @@ pub enum Message {
     /// Open a web link in the system's browser.
     OpenLink(String),
     FeedLoaded(Route, Result<VideoPage, ApiError>),
+    SubscribedChannelsLoaded(Result<Vec<ChannelSummary>, ApiError>),
     /// A further page of the Subscriptions or History list.
     FeedMoreLoaded(Route, Result<VideoPage, ApiError>),
 
@@ -208,6 +211,9 @@ pub enum Message {
     ToggleAutoplay,
     /// The resolution videos start at, from the settings.
     SetQuality(u32),
+    /// Show the All subscriptions page as rows (`true`) or boxes.
+    SetChannelRows(bool),
+    ChannelDescriptionLoaded(String, Result<Option<String>, ApiError>),
     /// YouTube's answer to adding a video to the account's watch history.
     MarkedWatched(String, Result<(), ApiError>),
     /// The queue's playlist ran out of fetched videos; here are more.
@@ -418,6 +424,12 @@ pub struct App {
     autoplay_next: Option<Route>,
     /// The Subscriptions or History list, whichever route is open.
     pub feed: Remote<VideoPage>,
+    /// The All subscriptions page: every channel the account subscribes to.
+    pub subscribed_channels: Remote<Vec<ChannelSummary>>,
+    /// Channel descriptions for the rows view, by channel id: asked for once
+    /// a row comes near the screen; `None` until it arrives (or if the
+    /// channel has none).
+    pub channel_descriptions: HashMap<String, Option<String>>,
     /// A further page of the current route's list is on its way.
     pub loading_more: bool,
 
@@ -463,7 +475,10 @@ impl App {
             .unwrap_or(1.0)
     }
 
-    pub fn new(options: Options, settings: Settings) -> (Self, Task<Message>) {
+    pub fn new(options: Options, mut settings: Settings) -> (Self, Task<Message>) {
+        if let Some(rows) = options.channel_rows {
+            settings.channel_rows = rows;
+        }
         let mut player = hh_player::default_backend();
         player.set_muted(options.mute);
         if let Some(speed) = options.speed {
@@ -523,6 +538,8 @@ impl App {
             queue: None,
             autoplay_next: None,
             feed: Remote::Idle,
+            subscribed_channels: Remote::Idle,
+            channel_descriptions: HashMap::new(),
             loading_more: false,
             signed_in: false,
             sign_in: SignIn::Idle,
@@ -559,6 +576,7 @@ impl App {
             },
             (Route::Recommended, _) => format!("Recommended - {APP_NAME}"),
             (Route::Subscriptions, _) => format!("Subscriptions - {APP_NAME}"),
+            (Route::SubscribedChannels, _) => format!("All subscriptions - {APP_NAME}"),
             (Route::History, _) => format!("History - {APP_NAME}"),
             (Route::SignIn, _) => format!("Sign in - {APP_NAME}"),
             (Route::Settings, _) => format!("Settings - {APP_NAME}"),
@@ -964,6 +982,7 @@ impl App {
                         Route::Channel(_) => self.channel = Remote::Idle,
                         Route::Playlist(_) => self.playlist = Remote::Idle,
                         Route::Subscriptions | Route::History => self.feed = Remote::Idle,
+                        Route::SubscribedChannels => self.subscribed_channels = Remote::Idle,
                         Route::SignIn => self.sign_in = SignIn::Idle,
                         Route::Settings => {}
                         Route::Watch(_) => {
@@ -1164,7 +1183,7 @@ impl App {
                     .into_iter()
                     .filter(|url| !self.images.contains_key(url))
                     .collect();
-                let fetch = self.fetch_images(missing);
+                let fetch = Task::batch([self.fetch_images(missing), self.fetch_channel_descriptions()]);
                 // Within a screenful of the end, the way YouTube's pages
                 // fetch the next batch before the reader gets there.
                 let seen = viewport.absolute_offset().y + viewport.bounds().height;
@@ -1396,6 +1415,25 @@ impl App {
                     }
                 }
                 Task::none()
+            }
+            Message::SubscribedChannelsLoaded(result) => {
+                if self.route != Route::SubscribedChannels {
+                    return Task::none();
+                }
+                match result {
+                    Ok(channels) => {
+                        // Every one of them is subscribed: their buttons say so.
+                        self.subscribed
+                            .extend(channels.iter().map(|channel| channel.id.clone()));
+                        let urls = channels.iter().filter_map(|c| c.avatar_url.clone()).collect();
+                        self.subscribed_channels = Remote::Ready(channels);
+                        Task::batch([self.fetch_images(urls), self.fetch_channel_descriptions()])
+                    }
+                    Err(e) => {
+                        self.subscribed_channels = Remote::Failed(e.to_string());
+                        Task::none()
+                    }
+                }
             }
             Message::FeedLoaded(route, result) => {
                 if self.route != route {
@@ -1889,6 +1927,24 @@ impl App {
                 self.settings.save();
                 Task::none()
             }
+            Message::SetChannelRows(rows) => {
+                self.settings.channel_rows = rows;
+                self.settings.save();
+                self.fetch_channel_descriptions()
+            }
+            Message::ChannelDescriptionLoaded(id, result) => {
+                match result {
+                    Ok(description) => {
+                        self.channel_descriptions.insert(id, description);
+                    }
+                    // Asked again when the row next comes into view.
+                    Err(e) => {
+                        log::debug!("no description for {id}: {e}");
+                        self.channel_descriptions.remove(&id);
+                    }
+                }
+                Task::none()
+            }
             Message::QueueMoreLoaded(playlist_id, result) => {
                 let Some(queue) = self.queue.as_mut().filter(|q| q.playlist_id == playlist_id)
                 else {
@@ -2202,6 +2258,7 @@ impl App {
             }
             Route::Playlist(_) => self.playlist = Remote::Idle,
             Route::Subscriptions | Route::History => self.feed = Remote::Idle,
+            Route::SubscribedChannels => self.subscribed_channels = Remote::Idle,
             Route::SignIn => self.sign_in = SignIn::Idle,
             Route::Settings => {}
         }
@@ -2605,6 +2662,18 @@ impl App {
                     |(id, result)| Message::PlaylistLoaded(id, Box::new(result)),
                 )
             }
+            Route::SubscribedChannels => {
+                if !self.signed_in
+                    || matches!(self.subscribed_channels, Remote::Ready(_) | Remote::Loading)
+                {
+                    return Task::none();
+                }
+                self.subscribed_channels = Remote::Loading;
+                Task::perform(
+                    async move { client.subscribed_channels().await },
+                    Message::SubscribedChannelsLoaded,
+                )
+            }
             Route::Subscriptions | Route::History => {
                 // Without an account the page says so instead of loading.
                 if !self.signed_in || matches!(self.feed, Remote::Loading) {
@@ -3006,6 +3075,39 @@ impl App {
     }
 
     /// Requests every URL that is not cached or in flight yet.
+    /// Descriptions of the channels whose rows are on or near the screen,
+    /// on the All subscriptions page as rows; each asked for once.
+    fn fetch_channel_descriptions(&mut self) -> Task<Message> {
+        let Remote::Ready(client) = &self.client else {
+            return Task::none();
+        };
+        if self.route != Route::SubscribedChannels || !self.settings.channel_rows {
+            return Task::none();
+        }
+        let Remote::Ready(channels) = &self.subscribed_channels else {
+            return Task::none();
+        };
+        let wanted: Vec<String> = self
+            .visible_channel_rows(channels.len())
+            .filter_map(|i| channels.get(i))
+            .filter(|channel| !self.channel_descriptions.contains_key(&channel.id))
+            .map(|channel| channel.id.clone())
+            .collect();
+        let mut tasks = Vec::new();
+        for id in wanted {
+            self.channel_descriptions.insert(id.clone(), None);
+            let client = client.clone();
+            tasks.push(Task::perform(
+                async move {
+                    let result = client.channel_description(&id).await;
+                    (id, result)
+                },
+                |(id, result)| Message::ChannelDescriptionLoaded(id, result),
+            ));
+        }
+        Task::batch(tasks)
+    }
+
     fn fetch_images(&mut self, urls: Vec<String>) -> Task<Message> {
         let Remote::Ready(client) = &self.client else {
             return Task::none();
