@@ -49,11 +49,11 @@ const CONTROLS_LINGER: Duration = Duration::from_secs(3);
 /// How much one Ctrl +/- press changes the interface scale.
 const ZOOM_STEP: f32 = 0.1;
 
-/// Decoded thumbnails kept in memory before the cache is dropped wholesale.
-const IMAGE_CACHE_LIMIT: usize = 1500;
 /// Further pages of the recommended feed in a row that brought nothing new
 /// before it stops asking: the topics have run dry.
 const FEED_DRY_RUNS: u8 = 4;
+/// Channel descriptions asked for at once on the All subscriptions page.
+const DESCRIPTION_REQUESTS: usize = 4;
 
 /// Where the user is. Each variant maps to one Hitchhiker page template.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +213,17 @@ pub enum Message {
     SetQuality(u32),
     /// Show the All subscriptions page as rows (`true`) or boxes.
     SetChannelRows(bool),
+    /// The disk cache's size in megabytes (0: off).
+    SetCacheMegabytes(u32),
+    /// Days an unused picture stays cached (0: no limit).
+    SetCacheDays(u32),
+    SetMemoryImages(usize),
+    ToggleClearCacheOnExit,
+    /// Empty the disk cache, the cached descriptions and the pictures in
+    /// memory.
+    ClearCache,
+    /// What the disk cache holds now.
+    CacheUsage(crate::cache::Usage),
     ChannelDescriptionLoaded(String, Result<Option<String>, ApiError>),
     /// YouTube's answer to adding a video to the account's watch history.
     MarkedWatched(String, Result<(), ApiError>),
@@ -426,10 +437,16 @@ pub struct App {
     pub feed: Remote<VideoPage>,
     /// The All subscriptions page: every channel the account subscribes to.
     pub subscribed_channels: Remote<Vec<ChannelSummary>>,
-    /// Channel descriptions for the rows view, by channel id: asked for once
-    /// a row comes near the screen; `None` until it arrives (or if the
-    /// channel has none).
-    pub channel_descriptions: HashMap<String, Option<String>>,
+    /// Channel descriptions for the rows view, kept between runs.
+    pub descriptions: crate::descriptions::Descriptions,
+    /// Pictures kept on disk between runs; `None` without a cache folder.
+    disk_cache: Option<crate::cache::DiskCache>,
+    /// What the disk cache holds, as last measured, for the settings page.
+    pub cache_usage: Option<crate::cache::Usage>,
+    /// Channels whose descriptions are wanted next, rows on screen first;
+    /// at most `DESCRIPTION_REQUESTS` are asked for at once.
+    description_queue: std::collections::VecDeque<String>,
+    descriptions_in_flight: HashSet<String>,
     /// A further page of the current route's list is on its way.
     pub loading_more: bool,
 
@@ -479,6 +496,7 @@ impl App {
         if let Some(rows) = options.channel_rows {
             settings.channel_rows = rows;
         }
+        let cache_limits = settings.cache_limits();
         let mut player = hh_player::default_backend();
         player.set_muted(options.mute);
         if let Some(speed) = options.speed {
@@ -539,7 +557,11 @@ impl App {
             autoplay_next: None,
             feed: Remote::Idle,
             subscribed_channels: Remote::Idle,
-            channel_descriptions: HashMap::new(),
+            descriptions: crate::descriptions::Descriptions::load(cache_limits),
+            disk_cache: crate::cache::DiskCache::new(cache_limits),
+            cache_usage: None,
+            description_queue: std::collections::VecDeque::new(),
+            descriptions_in_flight: HashSet::new(),
             loading_more: false,
             signed_in: false,
             sign_in: SignIn::Idle,
@@ -559,7 +581,16 @@ impl App {
             started: Instant::now(),
             screenshot_requested: false,
         };
-        (app, Task::perform(crate::early::connect(), Message::Connected))
+        // The disk cache is brought within its limits once per run, at the
+        // start, and again every few hundred pictures it takes in.
+        let trim = match app.disk_cache.clone() {
+            Some(cache) => Task::perform(async move { cache.trim().await }, Message::CacheUsage),
+            None => Task::none(),
+        };
+        (
+            app,
+            Task::batch([Task::perform(crate::early::connect(), Message::Connected), trim]),
+        )
     }
 
     pub fn title(&self) -> String {
@@ -1425,8 +1456,9 @@ impl App {
                         // Every one of them is subscribed: their buttons say so.
                         self.subscribed
                             .extend(channels.iter().map(|channel| channel.id.clone()));
-                        let urls = channels.iter().filter_map(|c| c.avatar_url.clone()).collect();
                         self.subscribed_channels = Remote::Ready(channels);
+                        // The pictures near the screen; the rest as it scrolls.
+                        let urls = self.visible_thumbnails();
                         Task::batch([self.fetch_images(urls), self.fetch_channel_descriptions()])
                     }
                     Err(e) => {
@@ -1927,23 +1959,68 @@ impl App {
                 self.settings.save();
                 Task::none()
             }
+            Message::SetCacheMegabytes(megabytes) => {
+                self.settings.cache_mb = Some(megabytes);
+                self.settings.save();
+                self.apply_cache_limits()
+            }
+            Message::SetCacheDays(days) => {
+                self.settings.cache_days = Some(days);
+                self.settings.save();
+                self.apply_cache_limits()
+            }
+            Message::SetMemoryImages(count) => {
+                self.settings.memory_images = Some(count);
+                self.settings.save();
+                // Over the new limit: start over with what is on screen.
+                if self.images.len() > count {
+                    self.images.clear();
+                    let urls = self.visible_thumbnails();
+                    return self.fetch_images(urls);
+                }
+                Task::none()
+            }
+            Message::ToggleClearCacheOnExit => {
+                self.settings.cache_clear_on_exit = !self.settings.cache_clear_on_exit;
+                self.settings.save();
+                Task::none()
+            }
+            Message::ClearCache => {
+                self.descriptions.clear();
+                self.images.clear();
+                let refill = {
+                    let urls = self.visible_thumbnails();
+                    self.fetch_images(urls)
+                };
+                let clear = match self.disk_cache.clone() {
+                    Some(cache) => {
+                        Task::perform(async move { cache.clear().await }, Message::CacheUsage)
+                    }
+                    None => Task::none(),
+                };
+                Task::batch([clear, refill])
+            }
+            Message::CacheUsage(usage) => {
+                self.cache_usage = Some(usage);
+                Task::none()
+            }
             Message::SetChannelRows(rows) => {
                 self.settings.channel_rows = rows;
                 self.settings.save();
                 self.fetch_channel_descriptions()
             }
             Message::ChannelDescriptionLoaded(id, result) => {
+                self.descriptions_in_flight.remove(&id);
                 match result {
-                    Ok(description) => {
-                        self.channel_descriptions.insert(id, description);
-                    }
+                    Ok(description) => self.descriptions.record(&id, description),
                     // Asked again when the row next comes into view.
-                    Err(e) => {
-                        log::debug!("no description for {id}: {e}");
-                        self.channel_descriptions.remove(&id);
-                    }
+                    Err(e) => log::debug!("no description for {id}: {e}"),
                 }
-                Task::none()
+                let next = self.request_descriptions();
+                if self.descriptions_in_flight.is_empty() {
+                    self.descriptions.save(self.settings.cache_limits());
+                }
+                next
             }
             Message::QueueMoreLoaded(playlist_id, result) => {
                 let Some(queue) = self.queue.as_mut().filter(|q| q.playlist_id == playlist_id)
@@ -2692,7 +2769,11 @@ impl App {
                     |(route, result)| Message::FeedLoaded(route, result),
                 )
             }
-            Route::Settings => Task::none(),
+            // The cache's size, as the settings page shows it.
+            Route::Settings => match self.disk_cache.clone() {
+                Some(cache) => Task::perform(async move { cache.usage().await }, Message::CacheUsage),
+                None => Task::none(),
+            },
             Route::SignIn => {
                 if !matches!(self.sign_in, SignIn::Idle) {
                     return Task::none();
@@ -3039,6 +3120,14 @@ impl App {
     fn persist(&mut self) {
         self.note_progress();
         self.progress.save();
+        if self.settings.cache_clear_on_exit {
+            self.descriptions.clear();
+            if let Some(cache) = &self.disk_cache {
+                cache.clear_now();
+            }
+        } else {
+            self.descriptions.save(self.settings.cache_limits());
+        }
         if std::mem::take(&mut self.settings_dirty) {
             self.settings.save();
         }
@@ -3076,26 +3165,40 @@ impl App {
 
     /// Requests every URL that is not cached or in flight yet.
     /// Descriptions of the channels whose rows are on or near the screen,
-    /// on the All subscriptions page as rows; each asked for once.
+    /// on the All subscriptions page as rows, unless read recently.
     fn fetch_channel_descriptions(&mut self) -> Task<Message> {
-        let Remote::Ready(client) = &self.client else {
-            return Task::none();
-        };
         if self.route != Route::SubscribedChannels || !self.settings.channel_rows {
             return Task::none();
         }
         let Remote::Ready(channels) = &self.subscribed_channels else {
             return Task::none();
         };
-        let wanted: Vec<String> = self
-            .visible_channel_rows(channels.len())
+        // Only what is on screen now: rows scrolled past are not worth
+        // waiting behind.
+        self.description_queue = self
+            .visible_channels(channels.len())
             .filter_map(|i| channels.get(i))
-            .filter(|channel| !self.channel_descriptions.contains_key(&channel.id))
+            .filter(|channel| {
+                !self.descriptions.is_fresh(&channel.id)
+                    && !self.descriptions_in_flight.contains(&channel.id)
+            })
             .map(|channel| channel.id.clone())
             .collect();
+        self.request_descriptions()
+    }
+
+    /// Asks for queued descriptions while fewer than `DESCRIPTION_REQUESTS`
+    /// are on their way.
+    fn request_descriptions(&mut self) -> Task<Message> {
+        let Remote::Ready(client) = &self.client else {
+            return Task::none();
+        };
         let mut tasks = Vec::new();
-        for id in wanted {
-            self.channel_descriptions.insert(id.clone(), None);
+        while self.descriptions_in_flight.len() < DESCRIPTION_REQUESTS {
+            let Some(id) = self.description_queue.pop_front() else {
+                break;
+            };
+            self.descriptions_in_flight.insert(id.clone());
             let client = client.clone();
             tasks.push(Task::perform(
                 async move {
@@ -3113,7 +3216,7 @@ impl App {
             return Task::none();
         };
         let mut urls = urls;
-        if self.images.len() + urls.len() > IMAGE_CACHE_LIMIT {
+        if self.images.len() + urls.len() > self.settings.memory_images() {
             // Crude but bounded: start over, with what is on screen first.
             self.images.clear();
             let mut visible = self.visible_thumbnails();
@@ -3128,15 +3231,40 @@ impl App {
             }
             self.images.insert(url.clone(), None);
             let client = client.clone();
+            let disk = self.disk_cache.clone();
             tasks.push(Task::perform(
                 async move {
+                    // From disk if it was seen before; else downloaded, and
+                    // kept for next time.
+                    if let Some(disk) = &disk {
+                        if let Some(bytes) = disk.get(&url).await {
+                            return (url, Ok(bytes));
+                        }
+                    }
                     let result = client.fetch_image(&url).await;
+                    if let (Some(disk), Ok(bytes)) = (&disk, &result) {
+                        disk.put(&url, bytes.clone()).await;
+                    }
                     (url, result)
                 },
                 |(url, result)| Message::ImageLoaded(url, result),
             ));
         }
         Task::batch(tasks)
+    }
+
+    /// Puts the cache settings in force: the folder is trimmed to them
+    /// (emptied if the cache is now off), and so are the descriptions.
+    fn apply_cache_limits(&mut self) -> Task<Message> {
+        let limits = self.settings.cache_limits();
+        if !limits.enabled() {
+            self.descriptions.clear();
+        }
+        let Some(cache) = self.disk_cache.as_ref().map(|c| c.with_limits(limits)) else {
+            return Task::none();
+        };
+        self.disk_cache = Some(cache.clone());
+        Task::perform(async move { cache.trim().await }, Message::CacheUsage)
     }
 
     pub fn image(&self, url: &str) -> Option<&image::Handle> {

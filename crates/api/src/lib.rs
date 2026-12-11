@@ -42,7 +42,7 @@ pub use model::{
     Rating, SignInCode, Storyboard, StreamKind, StreamOption, VideoPage, VideoState, VideoSummary,
     WatchPage,
 };
-use model::{AccountRows, FeedNext, HomeNext, TopicCursor, TopicState};
+use model::{AccountRows, FeedNext, HomeNext, RowToken, TopicCursor, TopicState};
 
 pub type Result<T> = std::result::Result<T, ApiError>;
 
@@ -77,9 +77,14 @@ const FALLBACK_SHELVES: &[&str] = &[
 const TOPICS_PER_PAGE: usize = 4;
 /// TV pages of the account's recommendations fetched per load.
 const ACCOUNT_PAGES: usize = 2;
-/// Shelf rows of the account's recommendations continued per load, once
-/// the home page itself has ended.
+/// Shelf rows of the account's recommendations read at once, once the home
+/// page itself has ended.
 const ROWS_PER_LOAD: usize = 4;
+/// New videos a load of the recommended feed's rows aims for (rows share
+/// many videos, so one round of reads can bring only a handful)...
+const FEED_RUN_VIDEOS: usize = 30;
+/// ...in at most this many rounds of `ROWS_PER_LOAD` reads.
+const FEED_RUN_ROUNDS: usize = 4;
 /// Times the account's home page is read afresh, once every row has ended,
 /// before the recommended feed turns to topic searches.
 const ACCOUNT_REFRESHES: u8 = 8;
@@ -230,7 +235,7 @@ struct AccountPages {
     /// More shelves; `None` once the page has ended.
     next: Option<String>,
     /// The token continuing each shelf's row (see [`tv::row_tokens`]).
-    rows: Vec<String>,
+    rows: Vec<RowToken>,
 }
 
 /// Videos from several runs, one from each in turn.
@@ -343,7 +348,7 @@ impl Client {
     pub async fn home(&self) -> Result<HomePage> {
         // Signed in, the page is the account's own recommendations.
         if self.signed_in() {
-            match self.account_home(None).await {
+            match self.account_home(None, AccountRows::default()).await {
                 Ok(page) if !page.shelves.is_empty() => return Ok(page),
                 Ok(_) => log::info!("the account's home feed is empty; using topic shelves"),
                 Err(e) => log::warn!("the account's home feed failed ({e}); using topic shelves"),
@@ -368,7 +373,8 @@ impl Client {
     /// The home page's shelves after a page whose `more` was `more`.
     pub async fn more_home(&self, more: &HomeMore) -> Result<HomePage> {
         match &more.0 {
-            HomeNext::Account(token) => self.account_home(Some(token)).await,
+            HomeNext::Account(token, rows) => self.account_home(Some(token), rows.clone()).await,
+            HomeNext::Rows(rows) => self.account_home_rows(rows.clone()).await,
             HomeNext::Topics(start) => self.topic_shelves(*start).await,
         }
     }
@@ -401,16 +407,35 @@ impl Client {
 
     /// The account's home page as a run of the feed: the first pages, or
     /// those after `token`. Their shelves' rows join `rows`.
+    /// Read on until about `FEED_RUN_VIDEOS` are new: a home page read
+    /// afresh mostly repeats what was shown.
     async fn account_feed(&self, token: Option<&str>, mut rows: AccountRows) -> Result<FeedPage> {
-        let pages = self.account_pages(token).await?;
-        rows.tokens.extend(pages.rows);
-        let videos: Vec<VideoSummary> = pages
-            .shelves
-            .into_iter()
-            .flat_map(|shelf| shelf.videos)
-            .filter(|video| rows.seen.insert(video.id.clone()))
-            .collect();
-        let next = match pages.next {
+        let mut token = token.map(str::to_owned);
+        let mut videos: Vec<VideoSummary> = Vec::new();
+        for round in 0..FEED_RUN_ROUNDS {
+            let pages = match self.account_pages(token.as_deref()).await {
+                Ok(pages) => pages,
+                Err(e) if round == 0 => return Err(e),
+                // What arrived is still worth showing; the next load retries.
+                Err(e) => {
+                    log::debug!("more of the account's feed failed: {e}");
+                    break;
+                }
+            };
+            rows.tokens.extend(pages.rows);
+            videos.extend(
+                pages
+                    .shelves
+                    .into_iter()
+                    .flat_map(|shelf| shelf.videos)
+                    .filter(|video| rows.seen.insert(video.id.clone())),
+            );
+            token = pages.next;
+            if videos.len() >= FEED_RUN_VIDEOS || token.is_none() {
+                break;
+            }
+        }
+        let next = match token {
             Some(token) => FeedNext::Account(token, rows),
             None => FeedNext::Rows(rows),
         };
@@ -420,9 +445,10 @@ impl Client {
         })
     }
 
-    /// More of the account's shelves' rows, `ROWS_PER_LOAD` of them, each
-    /// going back in line while it goes on. With none left the home page is
-    /// read afresh, up to `ACCOUNT_REFRESHES` times; then topics.
+    /// More of the account's shelves' rows: rounds of `ROWS_PER_LOAD` reads
+    /// until about `FEED_RUN_VIDEOS` new videos have come. With no rows
+    /// left the home page is read afresh, up to `ACCOUNT_REFRESHES` times;
+    /// then topics.
     async fn account_rows(&self, mut rows: AccountRows) -> Result<FeedPage> {
         if rows.tokens.is_empty() {
             if rows.refreshes >= ACCOUNT_REFRESHES {
@@ -433,11 +459,30 @@ impl Client {
             log::info!("the account's rows have ended; reading its home page afresh");
             return self.account_feed(None, rows).await;
         }
-        let picks: Vec<String> = (0..ROWS_PER_LOAD)
+        let mut videos = Vec::new();
+        for _ in 0..FEED_RUN_ROUNDS {
+            if videos.len() >= FEED_RUN_VIDEOS || rows.tokens.is_empty() {
+                break;
+            }
+            let runs = self.read_rows(&mut rows).await;
+            videos.extend(interleave(runs.into_iter().map(|(_, run)| run).collect()));
+        }
+        Ok(FeedPage {
+            videos,
+            more: Some(FeedMore(FeedNext::Rows(rows))),
+        })
+    }
+
+    /// The next `ROWS_PER_LOAD` of the account's shelf rows, read at once:
+    /// each one's title and the videos it brings that are new. A row that
+    /// brings some goes back in line; one that brings none has looped round
+    /// to videos already shown and is dropped, as is one that fails.
+    async fn read_rows(&self, rows: &mut AccountRows) -> Vec<(String, Vec<VideoSummary>)> {
+        let picks: Vec<RowToken> = (0..ROWS_PER_LOAD)
             .filter_map(|_| rows.tokens.pop_front())
             .collect();
-        let read = |token: Option<&String>| {
-            let token = token.cloned();
+        let read = |row: Option<&RowToken>| {
+            let token = row.map(|row| row.token.clone());
             async move {
                 let token = token?;
                 Some(
@@ -453,26 +498,33 @@ impl Client {
             read(picks.get(3))
         );
         let mut runs = Vec::new();
-        for result in [results.0, results.1, results.2, results.3].into_iter().flatten() {
+        for (row, result) in picks
+            .into_iter()
+            .zip([results.0, results.1, results.2, results.3])
+        {
             match result {
-                Ok(page) => {
+                Some(Ok(page)) => {
                     let videos: Vec<VideoSummary> = tv::videos(&page)
                         .into_iter()
                         .filter(|video| rows.seen.insert(video.id.clone()))
                         .collect();
                     if !videos.is_empty() {
-                        rows.tokens.extend(tv::row_next(&page));
+                        if let Some(token) = tv::row_next(&page) {
+                            rows.tokens.push_back(RowToken {
+                                title: row.title.clone(),
+                                token,
+                            });
+                        }
+                        runs.push((row.title, videos));
                     }
-                    runs.push(videos);
                 }
-                // Dropped: one broken row should not hold up the rest.
-                Err(e) => log::debug!("a row of the account's recommendations failed: {e}"),
+                Some(Err(e)) => {
+                    log::debug!("a row of the account's recommendations failed: {e}");
+                }
+                None => {}
             }
         }
-        Ok(FeedPage {
-            videos: interleave(runs),
-            more: Some(FeedMore(FeedNext::Rows(rows))),
-        })
+        runs
     }
 
     /// One page from each of three topics, interleaved.
@@ -1169,14 +1221,49 @@ impl Client {
     }
 
     /// The account's home page for the Home tab: `ACCOUNT_PAGES` pages of
-    /// its shelves, the first ones or those after `token`.
-    async fn account_home(&self, token: Option<&str>) -> Result<HomePage> {
+    /// its shelves, the first ones or those after `token`. Their shelves'
+    /// rows join `rows`, read on once the page ends.
+    async fn account_home(&self, token: Option<&str>, mut rows: AccountRows) -> Result<HomePage> {
         let pages = self.account_pages(token).await?;
-        // The TV page ends after a few dozen shelves; the topic shelves
-        // carry on from there.
+        rows.tokens.extend(pages.rows);
+        let mut shelves = pages.shelves;
+        for shelf in &mut shelves {
+            shelf.videos.retain(|video| rows.seen.insert(video.id.clone()));
+        }
+        shelves.retain(|shelf| !shelf.videos.is_empty());
+        let next = match pages.next {
+            Some(token) => HomeNext::Account(token, rows),
+            None => HomeNext::Rows(rows),
+        };
         Ok(HomePage {
-            shelves: pages.shelves,
-            more: Some(HomeMore(pages.next.map_or(HomeNext::Topics(0), HomeNext::Account))),
+            shelves,
+            more: Some(HomeMore(next)),
+        })
+    }
+
+    /// More of the home page's shelves once it has ended: a shelf for each
+    /// row read on, under its first shelf's title. With no rows left the
+    /// home page is read afresh, up to `ACCOUNT_REFRESHES` times; then the
+    /// topic shelves.
+    async fn account_home_rows(&self, mut rows: AccountRows) -> Result<HomePage> {
+        if rows.tokens.is_empty() {
+            if rows.refreshes >= ACCOUNT_REFRESHES {
+                log::info!("the account's home rows have run out; using topic shelves");
+                return self.topic_shelves(0).await;
+            }
+            rows.refreshes += 1;
+            log::info!("the account's home rows have ended; reading its home page afresh");
+            return self.account_home(None, rows).await;
+        }
+        let shelves = self
+            .read_rows(&mut rows)
+            .await
+            .into_iter()
+            .map(|(title, videos)| Shelf { title, videos })
+            .collect();
+        Ok(HomePage {
+            shelves,
+            more: Some(HomeMore(HomeNext::Rows(rows))),
         })
     }
 

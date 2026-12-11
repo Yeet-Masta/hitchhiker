@@ -111,7 +111,7 @@ pub(crate) enum FeedNext {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct AccountRows {
     /// A continuation token per row still going, read in turn.
-    pub tokens: std::collections::VecDeque<String>,
+    pub tokens: std::collections::VecDeque<RowToken>,
     /// How many times the home page has been read afresh after its rows
     /// ran out; each read brings a new mix of recommendations.
     pub refreshes: u8,
@@ -119,6 +119,13 @@ pub(crate) struct AccountRows {
     /// videos, so a row that brings none of its own has looped round to the
     /// others' and is dropped.
     pub seen: std::collections::HashSet<String>,
+}
+
+/// Where one home shelf's row goes on, and the shelf's title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RowToken {
+    pub title: String,
+    pub token: String,
 }
 
 /// How far each topic of the mixed feed has been read.
@@ -143,8 +150,11 @@ pub struct HomeMore(pub(crate) HomeNext);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HomeNext {
-    /// The account's recommendations: a continuation token of the TV page.
-    Account(String),
+    /// The account's recommendations: a continuation token of the TV page,
+    /// and the rows of the shelves read so far.
+    Account(String, AccountRows),
+    /// The TV page has ended: more of each of its shelves' rows, in turn.
+    Rows(AccountRows),
     /// Topic shelves, from this index into the topic list on.
     Topics(usize),
 }

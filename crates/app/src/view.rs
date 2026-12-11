@@ -50,6 +50,11 @@ const HEADING_GAP: f32 = 12.0;
 /// from the scroll position.
 const CHANNEL_ROW_AVATAR: f32 = 96.0;
 const CHANNEL_ROW_PITCH: f32 = CHANNEL_ROW_AVATAR + 24.0;
+/// The same page as boxes: a box's least width, its height (picture, name
+/// and button) and the gap between rows of them. Fixed for the same reason.
+const CHANNEL_TILE: f32 = 150.0;
+const CHANNEL_TILE_HEIGHT: f32 = 150.0;
+const CHANNEL_GRID_GAP: f32 = 24.0;
 /// Vertical gap between rows of grid lockups.
 const ROW_GAP: f32 = 15.0;
 /// Topics in the guide's "Best of" section. Each one runs a search.
@@ -643,6 +648,13 @@ impl App {
                     let (first, last) = self.list_band(videos.len(), PLAYLIST_LIST_TOP, PLAYLIST_PITCH);
                     videos[first..last].iter().map(VideoSummary::thumbnail_url).collect()
                 }
+                _ => Vec::new(),
+            },
+            (Route::SubscribedChannels, ..) => match &self.subscribed_channels {
+                Remote::Ready(channels) => self
+                    .visible_channels(channels.len())
+                    .filter_map(|i| channels.get(i)?.avatar_url.clone())
+                    .collect(),
                 _ => Vec::new(),
             },
             _ => Vec::new(),
@@ -1505,12 +1517,23 @@ impl App {
         self.padded(self.browse_width(), content)
     }
 
-    /// The rows of the All subscriptions page on or near the screen, by
-    /// index into its channels.
-    pub(crate) fn visible_channel_rows(&self, count: usize) -> std::ops::Range<usize> {
+    /// The channels of the All subscriptions page on or near the screen, by
+    /// index, in either layout.
+    pub(crate) fn visible_channels(&self, count: usize) -> std::ops::Range<usize> {
+        let (per_row, pitch) = if self.settings.channel_rows {
+            (1, CHANNEL_ROW_PITCH)
+        } else {
+            (self.channel_grid_columns(), CHANNEL_TILE_HEIGHT + CHANNEL_GRID_GAP)
+        };
         let (from, to) = self.band();
-        let row = |y: f32| ((y - CARD_GRID_TOP) / CHANNEL_ROW_PITCH).max(0.0) as usize;
-        row(from).min(count)..(row(to) + 1).min(count)
+        let row = |y: f32| ((y - CARD_GRID_TOP) / pitch).max(0.0) as usize;
+        (row(from) * per_row).min(count)..((row(to) + 1) * per_row).min(count)
+    }
+
+    /// Channel boxes side by side in the grid.
+    fn channel_grid_columns(&self) -> usize {
+        let room = self.grid_room().max(CHANNEL_TILE);
+        (((room + theme::GAP) / (CHANNEL_TILE + theme::GAP)).floor() as usize).max(1)
     }
 
     /// One channel per row, as YouTube's own channel list lays them out:
@@ -1570,10 +1593,10 @@ impl App {
                         .wrapping(iced::widget::text::Wrapping::None),
                 );
             }
-            if let Some(Some(description)) = self.channel_descriptions.get(&channel.id) {
+            if let Some(Some(description)) = self.descriptions.get(&channel.id) {
                 // Two lines of it, as the list shows.
                 details = details.push(
-                    container(text(description.as_str()).size(12).color(theme::text_muted()))
+                    container(text(description).size(12).color(theme::text_muted()))
                         .height(34)
                         .clip(true),
                 );
@@ -1599,9 +1622,8 @@ impl App {
     /// Channels in rows as wide as the page allows.
     fn channel_grid<'a>(&'a self, channels: &'a [ChannelSummary]) -> Element<'a, Message> {
         const AVATAR: f32 = 88.0;
-        const TILE: f32 = 150.0;
-        let room = self.grid_room().max(TILE);
-        let columns = (((room + theme::GAP) / (TILE + theme::GAP)).floor() as usize).max(1);
+        let room = self.grid_room().max(CHANNEL_TILE);
+        let columns = self.channel_grid_columns();
         let width = (room - (columns - 1) as f32 * theme::GAP) / columns as f32;
         // Round pictures in the modern look, as FreeTube draws them.
         let corner = if theme::is_modern() { AVATAR / 2.0 } else { 0.0 };
@@ -1654,10 +1676,11 @@ impl App {
             ]
             .spacing(6)
             .width(width)
+            .height(CHANNEL_TILE_HEIGHT)
             .into()
         };
 
-        let mut grid = column![].spacing(24);
+        let mut grid = column![].spacing(CHANNEL_GRID_GAP);
         for chunk in channels.chunks(columns) {
             grid = grid.push(row(chunk.iter().map(tile)).spacing(theme::GAP));
         }
@@ -1665,6 +1688,109 @@ impl App {
     }
 
     // --------------------------------------------------------- settings
+
+    /// The cache: thumbnails and channel pictures kept on disk (how much,
+    /// for how long, emptied on closing or now), pictures kept in memory,
+    /// and what it holds at the moment.
+    fn cache_settings(&self) -> Element<'_, Message> {
+        use crate::settings::{CACHE_DAYS, CACHE_SIZES_MB, MEMORY_IMAGES};
+        fn choice(label: String, on: bool, message: Message) -> Element<'static, Message> {
+            button(text(label).size(13).font(if on { theme::FONT_BOLD } else { theme::FONT }))
+                .padding(Padding::from([7, 14]))
+                .style(if on {
+                    theme::button_primary
+                } else {
+                    theme::button_default
+                })
+                .on_press(message)
+                .into()
+        }
+        let heading = |title: &'static str, detail: &'static str| {
+            column![
+                text(title).size(13).font(theme::FONT_MEDIUM).color(theme::text_strong()),
+                text(detail).size(12).color(theme::text_muted()),
+            ]
+            .spacing(2)
+        };
+        let limits = self.settings.cache_limits();
+
+        let mut sizes = row![].spacing(8);
+        for mb in CACHE_SIZES_MB {
+            let label = match mb {
+                0 => "Off".to_owned(),
+                mb if mb >= 1000 => format!("{} GB", mb / 1000),
+                mb => format!("{mb} MB"),
+            };
+            sizes = sizes.push(choice(label, mb == limits.megabytes, Message::SetCacheMegabytes(mb)));
+        }
+        let mut ages = row![].spacing(8);
+        for days in CACHE_DAYS {
+            let label = match days {
+                0 => "Never".to_owned(),
+                1 => "1 day".to_owned(),
+                days => format!("{days} days"),
+            };
+            let message = Message::SetCacheDays(days);
+            ages = ages.push(if limits.enabled() {
+                choice(label, days == limits.days, message)
+            } else {
+                // Nothing on disk to drop.
+                button(text(label).size(13))
+                    .padding(Padding::from([7, 14]))
+                    .style(theme::button_default)
+                    .into()
+            });
+        }
+        let wanted = self.settings.memory_images();
+        let mut memory = row![].spacing(8);
+        for count in MEMORY_IMAGES {
+            memory = memory.push(choice(
+                format!("{count}"),
+                count == wanted,
+                Message::SetMemoryImages(count),
+            ));
+        }
+
+        let usage = match self.cache_usage {
+            Some(usage) => format!(
+                "Holding {} in {} pictures, and {} channel descriptions.",
+                format_bytes(usage.bytes),
+                usage.files,
+                self.descriptions.len()
+            ),
+            None => "Measuring\u{2026}".to_owned(),
+        };
+        let clear = row![
+            button(text("Clear cache now").size(12).font(theme::FONT_BOLD))
+                .padding(Padding::from([7, 14]))
+                .style(theme::button_default)
+                .on_press(Message::ClearCache),
+            text(usage).size(12).color(theme::text_muted()),
+        ]
+        .spacing(12)
+        .align_y(iced::Center);
+
+        column![
+            text("Cache").size(14).font(theme::FONT_MEDIUM).color(theme::text_strong()),
+            text("Thumbnails and channel pictures are kept on disk, so pages you have seen before draw without downloading them again.")
+                .size(12)
+                .color(theme::text_muted()),
+            heading("Disk space", "The most the cache may use. The least recently used pictures go first when it is full."),
+            sizes.wrap(),
+            heading("Remove pictures unused for", "Older ones are dropped even when there is room."),
+            ages.wrap(),
+            iced::widget::checkbox(self.settings.cache_clear_on_exit)
+                .label("Clear the cache whenever Hitchhiker closes")
+                .size(14)
+                .text_size(13)
+                .on_toggle(|_| Message::ToggleClearCacheOnExit),
+            heading("Pictures kept in memory", "More makes going back to a page faster, at the cost of memory."),
+            memory.wrap(),
+            clear,
+        ]
+        .spacing(8)
+        .into()
+    }
 
     /// The look, colour scheme, interface size and side bar choices.
     fn settings_page(&self) -> Element<'_, Message> {
@@ -1775,6 +1901,7 @@ impl App {
                 "Videos start at this resolution, or the closest lower one offered. The player's quality menu still switches any video.",
                 qualities.wrap(),
             ),
+            self.cache_settings(),
         ]
         .spacing(24);
         let s = &self.settings;
@@ -2211,4 +2338,16 @@ fn failure<'a>(headline: &'a str, error: &'a str) -> Element<'a, Message> {
         .center_x(Length::Fill)
         .padding(30),
     )
+}
+
+/// `1234567` -> `"1.2 MB"`.
+fn format_bytes(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1000.0 {
+        format!("{:.1} GB", mb / 1024.0)
+    } else if mb >= 10.0 {
+        format!("{mb:.0} MB")
+    } else {
+        format!("{mb:.1} MB")
+    }
 }

@@ -9,7 +9,7 @@
 
 use serde_json::Value;
 
-use crate::model::{ChannelSummary, Shelf, VideoSummary};
+use crate::model::{ChannelSummary, RowToken, Shelf, VideoSummary};
 use crate::text;
 
 /// Text as YouTube stores it: plain, or split into runs.
@@ -378,7 +378,7 @@ pub(crate) fn next_page(page: &Value) -> Option<String> {
 /// The token that continues each shelf's row, for the shelves that have
 /// one, in page order. A home shelf shows five or so videos; its row goes on
 /// for many more, ten at a time.
-pub(crate) fn row_tokens(page: &Value) -> Vec<String> {
+pub(crate) fn row_tokens(page: &Value) -> Vec<RowToken> {
     fn first_token(value: &Value) -> Option<String> {
         match value {
             Value::Object(map) => {
@@ -395,11 +395,14 @@ pub(crate) fn row_tokens(page: &Value) -> Vec<String> {
             _ => None,
         }
     }
-    fn find(value: &Value, out: &mut Vec<String>) {
+    fn find(value: &Value, out: &mut Vec<RowToken>) {
         match value {
             Value::Object(map) => {
                 if let Some(shelf) = map.get("shelfRenderer") {
-                    out.extend(first_token(shelf));
+                    out.extend(first_token(shelf).map(|token| RowToken {
+                        title: shelf_title(shelf),
+                        token,
+                    }));
                     return;
                 }
                 map.values().for_each(|child| find(child, out));
@@ -420,18 +423,22 @@ pub(crate) fn row_next(page: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// A home shelf's heading, or "Recommended" for one without.
+fn shelf_title(shelf: &Value) -> String {
+    shelf
+        .pointer("/headerRenderer/shelfHeaderRenderer/avatarLockup/avatarLockupRenderer/title")
+        .or_else(|| shelf.pointer("/headerRenderer/shelfHeaderRenderer/title"))
+        .or_else(|| shelf.get("title"))
+        .and_then(text_of)
+        .unwrap_or_else(|| "Recommended".to_owned())
+}
+
 fn find_shelves(value: &Value, out: &mut Vec<Shelf>) {
     match value {
         Value::Object(map) => {
             if let Some(shelf) = map.get("shelfRenderer") {
-                let title = shelf
-                    .pointer("/headerRenderer/shelfHeaderRenderer/avatarLockup/avatarLockupRenderer/title")
-                    .or_else(|| shelf.pointer("/headerRenderer/shelfHeaderRenderer/title"))
-                    .or_else(|| shelf.get("title"))
-                    .and_then(text_of)
-                    .unwrap_or_else(|| "Recommended".to_owned());
                 out.push(Shelf {
-                    title,
+                    title: shelf_title(shelf),
                     videos: videos(shelf),
                 });
                 return;
@@ -582,13 +589,17 @@ mod tests {
     fn finds_each_shelf_row_and_where_it_goes_on() {
         let page = json!({ "sectionListRenderer": {
             "contents": [
-                { "shelfRenderer": { "content": { "horizontalListRenderer": next("row1") } } },
+                { "shelfRenderer": { "title": { "simpleText": "Gaming" }, "content": { "horizontalListRenderer": next("row1") } } },
                 { "shelfRenderer": { "content": { "horizontalListRenderer": {} } } },
                 { "shelfRenderer": { "content": { "horizontalListRenderer": next("row3") } } }
             ],
             "continuations": [{ "nextContinuationData": { "continuation": "page" } }]
         } });
-        assert_eq!(row_tokens(&page), ["row1", "row3"]);
+        let rows = row_tokens(&page);
+        let tokens: Vec<_> = rows.iter().map(|r| r.token.as_str()).collect();
+        assert_eq!(tokens, ["row1", "row3"]);
+        assert_eq!(rows[0].title, "Gaming");
+        assert_eq!(rows[1].title, "Recommended");
         assert_eq!(next_page(&page).as_deref(), Some("page"));
         let row = json!({ "continuationContents": { "horizontalListContinuation": next("row1b") } });
         assert_eq!(row_next(&row).as_deref(), Some("row1b"));

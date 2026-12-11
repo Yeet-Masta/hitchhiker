@@ -17,6 +17,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod cache;
+mod descriptions;
 mod early;
 mod logger;
 mod options;

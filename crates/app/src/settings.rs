@@ -39,6 +39,37 @@ pub struct Settings {
     /// The All subscriptions page as rows (picture, name, handle,
     /// subscribers, description) instead of boxes.
     pub channel_rows: bool,
+    /// Disk cache of pictures, in megabytes (0: off); `None` until set,
+    /// which means `DEFAULT_CACHE_MB`.
+    pub cache_mb: Option<u32>,
+    /// Days an unused picture stays in the disk cache (0: until the size
+    /// limit needs the room); `None` means `DEFAULT_CACHE_DAYS`.
+    pub cache_days: Option<u32>,
+    /// Empty the disk cache whenever the app closes.
+    pub cache_clear_on_exit: bool,
+    /// Pictures held in memory at once; `None` means `DEFAULT_MEMORY_IMAGES`.
+    pub memory_images: Option<usize>,
+}
+
+pub const DEFAULT_CACHE_MB: u32 = 500;
+pub const DEFAULT_CACHE_DAYS: u32 = 30;
+pub const DEFAULT_MEMORY_IMAGES: usize = 1500;
+/// The choices the settings offer.
+pub const CACHE_SIZES_MB: [u32; 6] = [0, 100, 250, 500, 1000, 2000];
+pub const CACHE_DAYS: [u32; 5] = [1, 7, 30, 90, 0];
+pub const MEMORY_IMAGES: [usize; 4] = [500, 1500, 3000, 6000];
+
+impl Settings {
+    pub fn cache_limits(&self) -> crate::cache::Limits {
+        crate::cache::Limits {
+            megabytes: self.cache_mb.unwrap_or(DEFAULT_CACHE_MB),
+            days: self.cache_days.unwrap_or(DEFAULT_CACHE_DAYS),
+        }
+    }
+
+    pub fn memory_images(&self) -> usize {
+        self.memory_images.unwrap_or(DEFAULT_MEMORY_IMAGES)
+    }
 }
 
 /// The resolution videos start at until the user picks one.
@@ -97,6 +128,16 @@ impl Settings {
                 ("dearrow", value) => settings.dearrow = value == "true",
                 ("autoplay", value) => settings.autoplay = value == "true",
                 ("channel_view", value) => settings.channel_rows = value == "rows",
+                ("cache_mb", value) => {
+                    settings.cache_mb = value.parse().ok().filter(|mb| CACHE_SIZES_MB.contains(mb));
+                }
+                ("cache_days", value) => {
+                    settings.cache_days = value.parse().ok().filter(|d| CACHE_DAYS.contains(d));
+                }
+                ("cache_clear_on_exit", value) => settings.cache_clear_on_exit = value == "true",
+                ("memory_images", value) => {
+                    settings.memory_images = value.parse().ok().filter(|n| MEMORY_IMAGES.contains(n));
+                }
                 ("sponsorblock_categories", value) => {
                     settings.sponsorblock_categories = value
                         .split(',')
@@ -158,6 +199,18 @@ impl Settings {
         }
         if self.channel_rows {
             text.push_str("channel_view=rows\n");
+        }
+        if let Some(mb) = self.cache_mb {
+            text.push_str(&format!("cache_mb={mb}\n"));
+        }
+        if let Some(days) = self.cache_days {
+            text.push_str(&format!("cache_days={days}\n"));
+        }
+        if self.cache_clear_on_exit {
+            text.push_str("cache_clear_on_exit=true\n");
+        }
+        if let Some(count) = self.memory_images {
+            text.push_str(&format!("memory_images={count}\n"));
         }
         if let Some(volume) = self.volume {
             text.push_str(&format!("volume={volume:.2}\n"));
@@ -270,6 +323,11 @@ mod tests {
                 dearrow: true,
                 autoplay: true,
                 quality: Some(1440),
+                channel_rows: true,
+                cache_mb: Some(0),
+                cache_days: Some(7),
+                cache_clear_on_exit: true,
+                memory_images: Some(3000),
             },
         ] {
             assert_eq!(Settings::parse(&settings.to_text()), settings);
