@@ -42,7 +42,7 @@ pub use model::{
     Rating, SignInCode, Storyboard, StreamKind, StreamOption, VideoPage, VideoState, VideoSummary,
     WatchPage,
 };
-use model::{FeedNext, HomeNext, TopicCursor, TopicState};
+use model::{AccountRows, FeedNext, HomeNext, TopicCursor, TopicState};
 
 pub type Result<T> = std::result::Result<T, ApiError>;
 
@@ -77,6 +77,16 @@ const FALLBACK_SHELVES: &[&str] = &[
 const TOPICS_PER_PAGE: usize = 4;
 /// TV pages of the account's recommendations fetched per load.
 const ACCOUNT_PAGES: usize = 2;
+/// Shelf rows of the account's recommendations continued per load, once
+/// the home page itself has ended.
+const ROWS_PER_LOAD: usize = 4;
+/// Times the account's home page is read afresh, once every row has ended,
+/// before the recommended feed turns to topic searches.
+const ACCOUNT_REFRESHES: u8 = 8;
+/// History and subscriptions: pages read at first, so the first screen is
+/// full (scrolling loads the rest).
+const LIST_FIRST_VIDEOS: usize = 40;
+const LIST_FIRST_PAGES: usize = 4;
 
 /// InnerTube client whose player response carries an HLS manifest.
 const HLS_CLIENT: &str = "VISIONOS";
@@ -214,16 +224,27 @@ fn parse_storyboard(spec: &str) -> Option<Storyboard> {
     (storyboard.width > 0 && storyboard.count > 0).then_some(storyboard)
 }
 
-/// The shelves of a home page as one run of videos.
-fn feed_from_home(page: HomePage) -> FeedPage {
-    FeedPage {
-        videos: page.shelves.into_iter().flat_map(|shelf| shelf.videos).collect(),
-        more: page.more.map(|more| {
-            FeedMore(match more.0 {
-                HomeNext::Account(token) => FeedNext::Account(token),
-                HomeNext::Topics(_) => FeedNext::Topics(TopicCursor::new()),
-            })
-        }),
+/// Some of the account's home page: its shelves and where it goes on.
+struct AccountPages {
+    shelves: Vec<Shelf>,
+    /// More shelves; `None` once the page has ended.
+    next: Option<String>,
+    /// The token continuing each shelf's row (see [`tv::row_tokens`]).
+    rows: Vec<String>,
+}
+
+/// Videos from several runs, one from each in turn.
+fn interleave(runs: Vec<Vec<VideoSummary>>) -> Vec<VideoSummary> {
+    let mut runs: Vec<_> = runs.into_iter().map(Vec::into_iter).collect();
+    let mut videos = Vec::new();
+    loop {
+        let before = videos.len();
+        for run in &mut runs {
+            videos.extend(run.next());
+        }
+        if videos.len() == before {
+            return videos;
+        }
     }
 }
 
@@ -353,13 +374,15 @@ impl Client {
     }
 
     /// The recommended feed: a flat run of videos that goes on for as long as
-    /// it is read. Signed in it starts with the account's recommendations;
-    /// after those (or without an account) it mixes searches on many topics,
-    /// a few pages of each in turn, starting somewhere different each launch.
+    /// it is read. Signed in it is the account's recommendations: the home
+    /// page's shelves, then more of each shelf's row, then the home page read
+    /// afresh. Only after all that (or without an account) it mixes searches
+    /// on many topics, a few pages of each in turn, starting somewhere
+    /// different each launch.
     pub async fn feed(&self) -> Result<FeedPage> {
         if self.signed_in() {
-            match self.account_home(None).await {
-                Ok(page) if !page.shelves.is_empty() => return Ok(feed_from_home(page)),
+            match self.account_feed(None, AccountRows::default()).await {
+                Ok(page) if !page.videos.is_empty() => return Ok(page),
                 Ok(_) => log::info!("the account's feed is empty; using topics"),
                 Err(e) => log::warn!("the account's feed failed ({e}); using topics"),
             }
@@ -370,11 +393,86 @@ impl Client {
     /// The feed after a run whose `more` was `more`.
     pub async fn more_feed(&self, more: &FeedMore) -> Result<FeedPage> {
         match &more.0 {
-            FeedNext::Account(token) => {
-                Ok(feed_from_home(self.account_home(Some(token)).await?))
-            }
+            FeedNext::Account(token, rows) => self.account_feed(Some(token), rows.clone()).await,
+            FeedNext::Rows(rows) => self.account_rows(rows.clone()).await,
             FeedNext::Topics(cursor) => self.topic_feed(cursor.clone()).await,
         }
+    }
+
+    /// The account's home page as a run of the feed: the first pages, or
+    /// those after `token`. Their shelves' rows join `rows`.
+    async fn account_feed(&self, token: Option<&str>, mut rows: AccountRows) -> Result<FeedPage> {
+        let pages = self.account_pages(token).await?;
+        rows.tokens.extend(pages.rows);
+        let videos: Vec<VideoSummary> = pages
+            .shelves
+            .into_iter()
+            .flat_map(|shelf| shelf.videos)
+            .filter(|video| rows.seen.insert(video.id.clone()))
+            .collect();
+        let next = match pages.next {
+            Some(token) => FeedNext::Account(token, rows),
+            None => FeedNext::Rows(rows),
+        };
+        Ok(FeedPage {
+            videos,
+            more: Some(FeedMore(next)),
+        })
+    }
+
+    /// More of the account's shelves' rows, `ROWS_PER_LOAD` of them, each
+    /// going back in line while it goes on. With none left the home page is
+    /// read afresh, up to `ACCOUNT_REFRESHES` times; then topics.
+    async fn account_rows(&self, mut rows: AccountRows) -> Result<FeedPage> {
+        if rows.tokens.is_empty() {
+            if rows.refreshes >= ACCOUNT_REFRESHES {
+                log::info!("the account's recommendations have run out; using topics");
+                return self.topic_feed(TopicCursor::new()).await;
+            }
+            rows.refreshes += 1;
+            log::info!("the account's rows have ended; reading its home page afresh");
+            return self.account_feed(None, rows).await;
+        }
+        let picks: Vec<String> = (0..ROWS_PER_LOAD)
+            .filter_map(|_| rows.tokens.pop_front())
+            .collect();
+        let read = |token: Option<&String>| {
+            let token = token.cloned();
+            async move {
+                let token = token?;
+                Some(
+                    self.account_request("/browse", serde_json::json!({ "continuation": token }))
+                        .await,
+                )
+            }
+        };
+        let results = tokio::join!(
+            read(picks.first()),
+            read(picks.get(1)),
+            read(picks.get(2)),
+            read(picks.get(3))
+        );
+        let mut runs = Vec::new();
+        for result in [results.0, results.1, results.2, results.3].into_iter().flatten() {
+            match result {
+                Ok(page) => {
+                    let videos: Vec<VideoSummary> = tv::videos(&page)
+                        .into_iter()
+                        .filter(|video| rows.seen.insert(video.id.clone()))
+                        .collect();
+                    if !videos.is_empty() {
+                        rows.tokens.extend(tv::row_next(&page));
+                    }
+                    runs.push(videos);
+                }
+                // Dropped: one broken row should not hold up the rest.
+                Err(e) => log::debug!("a row of the account's recommendations failed: {e}"),
+            }
+        }
+        Ok(FeedPage {
+            videos: interleave(runs),
+            more: Some(FeedMore(FeedNext::Rows(rows))),
+        })
     }
 
     /// One page from each of three topics, interleaved.
@@ -423,7 +521,7 @@ impl Client {
                     cursor.topics[i] = page
                         .continuation
                         .map_or(TopicState::Done, TopicState::Next);
-                    runs.push(page.videos.into_iter());
+                    runs.push(page.videos);
                 }
                 Err(e) => {
                     // Not tried again, or one broken topic would hold up
@@ -433,16 +531,7 @@ impl Client {
                 }
             }
         }
-        let mut videos = Vec::new();
-        loop {
-            let before = videos.len();
-            for run in &mut runs {
-                videos.extend(run.next());
-            }
-            if videos.len() == before {
-                break;
-            }
-        }
+        let videos = interleave(runs);
         if videos.is_empty() {
             if let Some(e) = first_error {
                 return Err(e);
@@ -853,14 +942,66 @@ impl Client {
         self.account.session.is_authenticated()
     }
 
-    /// Newest uploads of the channels the account subscribes to.
-    pub async fn subscriptions(&self) -> Result<Vec<VideoSummary>> {
-        Ok(tv::videos(&self.account_page("FEsubscriptions").await?))
+    /// Newest uploads of the channels the account subscribes to; more with
+    /// [`Client::more_account_videos`].
+    pub async fn subscriptions(&self) -> Result<VideoPage> {
+        self.account_videos("FEsubscriptions").await
     }
 
-    /// The account's watch history, most recent first.
-    pub async fn history(&self) -> Result<Vec<VideoSummary>> {
-        Ok(tv::videos(&self.account_page("FEhistory").await?))
+    /// The account's watch history, most recent first; more with
+    /// [`Client::more_account_videos`].
+    pub async fn history(&self) -> Result<VideoPage> {
+        self.account_videos("FEhistory").await
+    }
+
+    /// More of the subscriptions or the history, after a page whose
+    /// `continuation` was `token`.
+    pub async fn more_account_videos(&self, token: &str) -> Result<VideoPage> {
+        let page = self
+            .account_request("/browse", serde_json::json!({ "continuation": token }))
+            .await?;
+        Ok(VideoPage {
+            videos: tv::videos(&page),
+            continuation: tv::next_page(&page),
+            ..VideoPage::default()
+        })
+    }
+
+    /// The first pages of one of the account's video lists: enough of them
+    /// to fill a screen, since only scrolling asks for more.
+    async fn account_videos(&self, browse_id: &str) -> Result<VideoPage> {
+        let page = self.account_page(browse_id).await?;
+        let mut videos = tv::videos(&page);
+        let mut continuation = tv::next_page(&page);
+        for _ in 1..LIST_FIRST_PAGES {
+            if videos.len() >= LIST_FIRST_VIDEOS {
+                break;
+            }
+            let Some(token) = continuation.take() else {
+                break;
+            };
+            match self.more_account_videos(&token).await {
+                Ok(more) => {
+                    for video in more.videos {
+                        if !videos.iter().any(|v| v.id == video.id) {
+                            videos.push(video);
+                        }
+                    }
+                    continuation = more.continuation;
+                }
+                // What arrived is still worth showing; scrolling retries.
+                Err(e) => {
+                    log::debug!("more of {browse_id} failed: {e}");
+                    continuation = Some(token);
+                    break;
+                }
+            }
+        }
+        Ok(VideoPage {
+            videos,
+            continuation,
+            ..VideoPage::default()
+        })
     }
 
     /// Subscribes the account to a channel, or with `subscribe = false`
@@ -988,11 +1129,22 @@ impl Client {
         }
     }
 
-    /// The account's home page: its first screen of shelves and the next
-    /// two, about as much as YouTube's own home page shows before scrolling.
-    /// `ACCOUNT_PAGES` pages of the account's recommendations: the first
-    /// ones, or those after `token`.
+    /// The account's home page for the Home tab: `ACCOUNT_PAGES` pages of
+    /// its shelves, the first ones or those after `token`.
     async fn account_home(&self, token: Option<&str>) -> Result<HomePage> {
+        let pages = self.account_pages(token).await?;
+        // The TV page ends after a few dozen shelves; the topic shelves
+        // carry on from there.
+        Ok(HomePage {
+            shelves: pages.shelves,
+            more: Some(HomeMore(pages.next.map_or(HomeNext::Topics(0), HomeNext::Account))),
+        })
+    }
+
+    /// `ACCOUNT_PAGES` pages of the account's home page (about as much as
+    /// YouTube's own shows before scrolling): the first ones, or those
+    /// after `token`.
+    async fn account_pages(&self, token: Option<&str>) -> Result<AccountPages> {
         let mut page = match token {
             None => self.account_page("FEwhat_to_watch").await?,
             Some(token) => {
@@ -1001,6 +1153,7 @@ impl Client {
             }
         };
         let mut shelves = tv::shelves(&page);
+        let mut rows = tv::row_tokens(&page);
         let mut next = tv::next_page(&page);
         for _ in 1..ACCOUNT_PAGES {
             let Some(token) = next.take() else {
@@ -1019,6 +1172,7 @@ impl Client {
                 }
             }
             shelves.extend(tv::shelves(&page));
+            rows.extend(tv::row_tokens(&page));
             next = tv::next_page(&page);
         }
         // The TV pages repeat a video across shelves; show it once. (The app
@@ -1028,12 +1182,7 @@ impl Client {
             shelf.videos.retain(|video| seen.insert(video.id.clone()));
         }
         shelves.retain(|shelf| !shelf.videos.is_empty());
-        // The TV page ends after a few dozen shelves; the topic shelves
-        // carry on from there.
-        Ok(HomePage {
-            shelves,
-            more: Some(HomeMore(next.map_or(HomeNext::Topics(0), HomeNext::Account))),
-        })
+        Ok(AccountPages { shelves, next, rows })
     }
 
     /// A browse page of the account's, as the TV client sees it.

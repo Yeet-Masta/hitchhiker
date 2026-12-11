@@ -175,12 +175,25 @@ pub(crate) fn shelves(page: &Value) -> Vec<Shelf> {
     shelves
 }
 
-/// The token for the rest of a page of shelves (the home page loads more as
-/// it is scrolled), from the page or from an earlier continuation of it.
+/// The token for the rest of a page: of the home page's shelves, of the
+/// subscriptions list, or of the history grid, from the page or from an
+/// earlier continuation of it.
 pub(crate) fn next_page(page: &Value) -> Option<String> {
     match page {
         Value::Object(map) => {
-            for key in ["sectionListRenderer", "sectionListContinuation"] {
+            // Only the subscriptions' first tab ("All"); see `collect`.
+            if let Some(first_tab) = map
+                .get("tvSecondaryNavRenderer")
+                .and_then(|nav| nav.pointer("/sections/0/tvSecondaryNavSectionRenderer/tabs/0"))
+            {
+                return next_page(first_tab);
+            }
+            for key in [
+                "sectionListRenderer",
+                "sectionListContinuation",
+                "gridRenderer",
+                "gridContinuation",
+            ] {
                 if let Some(token) = map
                     .get(key)
                     .and_then(|list| list.pointer("/continuations/0/nextContinuationData/continuation"))
@@ -197,6 +210,51 @@ pub(crate) fn next_page(page: &Value) -> Option<String> {
         Value::Array(items) => items.iter().find_map(next_page),
         _ => None,
     }
+}
+
+/// The token that continues each shelf's row, for the shelves that have
+/// one, in page order. A home shelf shows five or so videos; its row goes on
+/// for many more, ten at a time.
+pub(crate) fn row_tokens(page: &Value) -> Vec<String> {
+    fn first_token(value: &Value) -> Option<String> {
+        match value {
+            Value::Object(map) => {
+                if let Some(token) = map
+                    .get("nextContinuationData")
+                    .and_then(|data| data.get("continuation"))
+                    .and_then(Value::as_str)
+                {
+                    return Some(token.to_owned());
+                }
+                map.values().find_map(first_token)
+            }
+            Value::Array(items) => items.iter().find_map(first_token),
+            _ => None,
+        }
+    }
+    fn find(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(shelf) = map.get("shelfRenderer") {
+                    out.extend(first_token(shelf));
+                    return;
+                }
+                map.values().for_each(|child| find(child, out));
+            }
+            Value::Array(items) => items.iter().for_each(|item| find(item, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    find(page, &mut out);
+    out
+}
+
+/// The token for more of a shelf's row, from a continuation of that row.
+pub(crate) fn row_next(page: &Value) -> Option<String> {
+    page.pointer("/continuationContents/horizontalListContinuation/continuations/0/nextContinuationData/continuation")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 fn find_shelves(value: &Value, out: &mut Vec<Shelf>) {
@@ -284,5 +342,41 @@ mod tests {
         ] } });
         let ids: Vec<_> = videos(&page).into_iter().map(|v| v.id).collect();
         assert_eq!(ids, ["aaaaaaaaaaa"]);
+    }
+
+    fn next(token: &str) -> Value {
+        json!({ "continuations": [{ "nextContinuationData": { "continuation": token } }] })
+    }
+
+    #[test]
+    fn finds_where_the_history_grid_and_subscriptions_go_on() {
+        let history = json!({ "contents": { "gridRenderer": next("grid") } });
+        assert_eq!(next_page(&history).as_deref(), Some("grid"));
+        let more = json!({ "continuationContents": { "gridContinuation": next("grid2") } });
+        assert_eq!(next_page(&more).as_deref(), Some("grid2"));
+        // Only the first tab's list continues the subscriptions.
+        let subscriptions = json!({ "tvSecondaryNavRenderer": { "sections": [
+            { "tvSecondaryNavSectionRenderer": { "tabs": [
+                { "tabRenderer": { "content": { "sectionListRenderer": next("all") } } },
+                { "tabRenderer": { "content": { "sectionListRenderer": next("one") } } }
+            ] } }
+        ] } });
+        assert_eq!(next_page(&subscriptions).as_deref(), Some("all"));
+    }
+
+    #[test]
+    fn finds_each_shelf_row_and_where_it_goes_on() {
+        let page = json!({ "sectionListRenderer": {
+            "contents": [
+                { "shelfRenderer": { "content": { "horizontalListRenderer": next("row1") } } },
+                { "shelfRenderer": { "content": { "horizontalListRenderer": {} } } },
+                { "shelfRenderer": { "content": { "horizontalListRenderer": next("row3") } } }
+            ],
+            "continuations": [{ "nextContinuationData": { "continuation": "page" } }]
+        } });
+        assert_eq!(row_tokens(&page), ["row1", "row3"]);
+        assert_eq!(next_page(&page).as_deref(), Some("page"));
+        let row = json!({ "continuationContents": { "horizontalListContinuation": next("row1b") } });
+        assert_eq!(row_next(&row).as_deref(), Some("row1b"));
     }
 }

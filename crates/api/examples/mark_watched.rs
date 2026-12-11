@@ -14,10 +14,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = hh_api::Client::connect().await?;
     client.restore_sign_in(&saved).await?;
     let first = |v: Vec<hh_api::VideoSummary>| v.first().map(|v| format!("{} ({})", v.title, v.id));
-    println!("history before: {:?}", first(client.history().await?));
+    println!("history before: {:?}", first(client.history().await?.videos));
     client.mark_watched(&id).await?;
     println!("marked {id} watched");
     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-    println!("history after: {:?}", first(client.history().await?));
+    println!("history after: {:?}", first(client.history().await?.videos));
     Ok(())
 }

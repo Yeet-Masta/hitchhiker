@@ -19,13 +19,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|v| format!("{} | {} | {:?} | {:?} | {:?}", v.title, v.channel, v.views, v.published, v.duration))
             .unwrap_or_default()
     };
-    match client.subscriptions().await {
-        Ok(v) => println!("subscriptions: {} videos; first: {}", v.len(), first(&v)),
-        Err(e) => println!("subscriptions FAILED: {e}"),
+    for (name, result) in [
+        ("subscriptions", client.subscriptions().await),
+        ("history", client.history().await),
+    ] {
+        match result {
+            Ok(mut page) => {
+                println!("{name}: {} videos; first: {}", page.videos.len(), first(&page.videos));
+                // Scrolling loads the rest: a few more pages.
+                for _ in 0..3 {
+                    let Some(token) = page.continuation.take() else { break };
+                    match client.more_account_videos(&token).await {
+                        Ok(more) => {
+                            println!("  more {name}: {} videos; first: {}", more.videos.len(), first(&more.videos));
+                            page = more;
+                        }
+                        Err(e) => println!("  more {name} FAILED: {e}"),
+                    }
+                }
+            }
+            Err(e) => println!("{name} FAILED: {e}"),
+        }
     }
-    match client.history().await {
-        Ok(v) => println!("history: {} videos; first: {}", v.len(), first(&v)),
-        Err(e) => println!("history FAILED: {e}"),
+    // The recommended feed, read deep: it should stay the account's.
+    match client.feed().await {
+        Ok(mut page) => {
+            let mut seen = std::collections::HashSet::new();
+            for load in 1..=20 {
+                let new = page.videos.iter().filter(|v| seen.insert(v.id.clone())).count();
+                println!("feed load {load}: {} videos, {new} new; {:?}", page.videos.len(), page.more);
+                let Some(more) = page.more.take() else { break };
+                page = match client.more_feed(&more).await {
+                    Ok(page) => page,
+                    Err(e) => { println!("feed FAILED: {e}"); break }
+                };
+            }
+        }
+        Err(e) => println!("feed FAILED: {e}"),
     }
     match client.home().await {
         Ok(mut page) => {

@@ -23,15 +23,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let credentials = client.finish_sign_in(&code).await?;
     println!("approved; signed_in = {}", client.signed_in());
-    report("subscriptions", client.subscriptions().await.map(|v| v.len()));
-    report("history", client.history().await.map(|v| v.len()));
+    report("subscriptions", client.subscriptions().await.map(|v| v.videos.len()));
+    report("history", client.history().await.map(|v| v.videos.len()));
     report("home", client.home().await.map(|page| page.shelves.len()));
 
     let fresh = hh_api::Client::connect().await?;
     match fresh.restore_sign_in(&credentials).await {
         Ok(_) => {
             println!("restored from saved credentials");
-            report("subscriptions (restored)", fresh.subscriptions().await.map(|v| v.len()));
+            report("subscriptions (restored)", fresh.subscriptions().await.map(|v| v.videos.len()));
         }
         Err(e) => println!("restoring failed: {e}"),
     }

@@ -1406,16 +1406,20 @@ impl App {
             match &self.feed {
                 Remote::Idle | Remote::Loading => hh_ui::notice("Loading\u{2026}", None),
                 Remote::Failed(error) => failure("This could not be loaded", error),
-                Remote::Ready(videos) if videos.is_empty() => {
+                Remote::Ready(page) if page.videos.is_empty() && page.continuation.is_none() => {
                     hh_ui::notice("Nothing here yet.", None)
                 }
-                Remote::Ready(videos) => hh_ui::card(
-                    column![
+                Remote::Ready(page) => {
+                    let mut content = column![
                         container(hh_ui::section_title(title)).height(HEADING_HEIGHT),
-                        self.video_grid(videos, CARD_GRID_TOP)
+                        self.video_grid(&page.videos, CARD_GRID_TOP)
                     ]
-                    .spacing(HEADING_GAP),
-                ),
+                    .spacing(HEADING_GAP);
+                    if let Some(more) = self.more_button(page.continuation.is_some()) {
+                        content = content.push(more);
+                    }
+                    hh_ui::card(content)
+                }
             }
         };
         self.padded(self.browse_width(), content)

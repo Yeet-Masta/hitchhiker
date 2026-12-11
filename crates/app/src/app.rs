@@ -135,7 +135,9 @@ pub enum Message {
     PlaylistMoreLoaded(String, Result<VideoPage, ApiError>),
     /// Open a web link in the system's browser.
     OpenLink(String),
-    FeedLoaded(Route, Result<Vec<VideoSummary>, ApiError>),
+    FeedLoaded(Route, Result<VideoPage, ApiError>),
+    /// A further page of the Subscriptions or History list.
+    FeedMoreLoaded(Route, Result<VideoPage, ApiError>),
 
     // Account
     /// The masthead's account button: sign in, or out.
@@ -415,7 +417,7 @@ pub struct App {
     /// Where to go once the current video has ended (the next one).
     autoplay_next: Option<Route>,
     /// The Subscriptions or History list, whichever route is open.
-    pub feed: Remote<Vec<VideoSummary>>,
+    pub feed: Remote<VideoPage>,
     /// A further page of the current route's list is on its way.
     pub loading_more: bool,
 
@@ -1400,15 +1402,40 @@ impl App {
                     return Task::none();
                 }
                 match result {
-                    Ok(videos) => {
-                        let urls = videos.iter().map(VideoSummary::thumbnail_url).collect();
-                        self.feed = Remote::Ready(videos);
+                    Ok(page) => {
+                        let urls = page.videos.iter().map(VideoSummary::thumbnail_url).collect();
+                        self.feed = Remote::Ready(page);
                         self.fetch_images(urls)
                     }
                     Err(e) => {
                         self.feed = Remote::Failed(e.to_string());
                         Task::none()
                     }
+                }
+            }
+            Message::FeedMoreLoaded(route, result) => {
+                if self.route != route {
+                    return Task::none();
+                }
+                self.loading_more = false;
+                match (result, &mut self.feed) {
+                    (Ok(more), Remote::Ready(page)) => {
+                        let urls: Vec<String> =
+                            more.videos.iter().map(VideoSummary::thumbnail_url).collect();
+                        // A page of nothing but Shorts adds no videos; go
+                        // straight on so the list does not stall.
+                        let empty = urls.is_empty() && more.continuation.is_some();
+                        append_page(&mut page.videos, &mut page.continuation, more);
+                        if empty {
+                            return self.load_more();
+                        }
+                        self.fetch_images(urls)
+                    }
+                    (Err(e), _) => {
+                        log::warn!("could not load more of the list: {e}");
+                        Task::none()
+                    }
+                    _ => Task::none(),
                 }
             }
             Message::WatchLoaded(id, result) => {
@@ -2370,6 +2397,23 @@ impl App {
                         (id, result)
                     },
                     |(id, result)| Message::ChannelMoreLoaded(id, result),
+                )
+            }
+            (Route::Subscriptions | Route::History, ..) => {
+                let Remote::Ready(VideoPage {
+                    continuation: Some(token),
+                    ..
+                }) = &self.feed
+                else {
+                    return Task::none();
+                };
+                let (route, token) = (self.route.clone(), token.clone());
+                Task::perform(
+                    async move {
+                        let result = client.more_account_videos(&token).await;
+                        (route, result)
+                    },
+                    |(route, result)| Message::FeedMoreLoaded(route, result),
                 )
             }
             _ => return Task::none(),
