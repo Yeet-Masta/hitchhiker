@@ -2168,8 +2168,10 @@ dependencies = [
  "iced",
  "libloading",
  "log",
+ "serde",
  "tokio",
  "winresource",
+ "zbus",
 ]
 
 [[package]]

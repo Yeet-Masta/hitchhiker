@@ -33,6 +33,13 @@ tokio = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 libloading = "0.8"
 
+# Keeping the screen awake while a video plays (awake.rs): the freedesktop
+# ScreenSaver interface over D-Bus. zbus is in the tree already (iced's
+# theme detection).
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+serde = "1"
+
 [build-dependencies]
 # The .exe's icon and version details, from assets/hitchhiker.ico.
 winresource = "0.1"

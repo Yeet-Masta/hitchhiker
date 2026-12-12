@@ -482,6 +482,8 @@ pub struct App {
     pub images: HashMap<String, Option<image::Handle>>,
 
     pub player: Box<dyn VideoBackend>,
+    /// Held while a video plays, so the computer does not go to sleep.
+    keep_awake: crate::awake::KeepAwake,
 
     options: Options,
     started: Instant,
@@ -589,6 +591,7 @@ impl App {
             watch_state: WatchState::default(),
             images: HashMap::new(),
             player,
+            keep_awake: crate::awake::KeepAwake::default(),
             options,
             started: Instant::now(),
             screenshot_requested: false,
@@ -678,6 +681,18 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.update_inner(message);
+        // Every change of playback state comes through a message.
+        let playing = matches!(self.route, Route::Watch(_))
+            && matches!(
+                self.player.state(),
+                hh_player::PlaybackState::Playing | hh_player::PlaybackState::Buffering
+            );
+        self.keep_awake.set(playing);
+        task
+    }
+
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         if !crate::perf::enabled() {
             return self.handle(message);
         }
