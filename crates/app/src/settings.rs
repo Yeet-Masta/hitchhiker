@@ -36,6 +36,8 @@ pub struct Settings {
     /// The resolution videos start at (the tallest offered that is not
     /// taller); `None` until one was picked, which means `DEFAULT_QUALITY`.
     pub quality: Option<u32>,
+    /// Show at most 30 frames a second, for battery (the quality menu).
+    pub max_30fps: bool,
     /// The All subscriptions page as rows (picture, name, handle,
     /// subscribers, description) instead of boxes.
     pub channel_rows: bool,
@@ -127,6 +129,7 @@ impl Settings {
                 ("sponsorblock", value) => settings.sponsorblock = value == "true",
                 ("dearrow", value) => settings.dearrow = value == "true",
                 ("autoplay", value) => settings.autoplay = value == "true",
+                ("max_30fps", value) => settings.max_30fps = value == "true",
                 ("channel_view", value) => settings.channel_rows = value == "rows",
                 ("cache_mb", value) => {
                     settings.cache_mb = value.parse().ok().filter(|mb| CACHE_SIZES_MB.contains(mb));
@@ -196,6 +199,9 @@ impl Settings {
         if let Some(quality) = self.quality {
             text.push_str(&format!("quality={quality}
 "));
+        }
+        if self.max_30fps {
+            text.push_str("max_30fps=true\n");
         }
         if self.channel_rows {
             text.push_str("channel_view=rows\n");
@@ -323,6 +329,7 @@ mod tests {
                 dearrow: true,
                 autoplay: true,
                 quality: Some(1440),
+                max_30fps: true,
                 channel_rows: true,
                 cache_mb: Some(0),
                 cache_days: Some(7),

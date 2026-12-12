@@ -21,6 +21,29 @@ fn pixel_format(format: PixelFormat) -> Option<Pixel> {
     })
 }
 
+/// A decoded frame kept, by reference, for the planes that point into it.
+pub struct HeldFrame(frame::Video);
+
+// SAFETY: the frame is only read once held (its buffers are reference
+// counted and nobody writes to them after decoding); FFmpeg frames may be
+// read from any thread.
+unsafe impl Send for HeldFrame {}
+unsafe impl Sync for HeldFrame {}
+
+impl HeldFrame {
+    pub(crate) fn plane(&self, index: usize) -> &[u8] {
+        self.0.data(index)
+    }
+
+    /// A new reference to `source`'s buffers, without copying pixels.
+    fn reference(source: &frame::Video) -> Option<Self> {
+        let mut held = frame::Video::empty();
+        // SAFETY: both are valid frames; `held` is empty.
+        let result = unsafe { ffi::av_frame_ref(held.as_mut_ptr(), source.as_ptr()) };
+        (result >= 0).then_some(HeldFrame(held))
+    }
+}
+
 type ScalerKey = (Pixel, u32, u32, Pixel, u32, u32);
 
 #[derive(Default)]
@@ -59,8 +82,10 @@ impl Scaler {
             return Err(VideoProcessingError::FrameEmpty);
         }
 
+        let unconverted =
+            source_format == target && (width, height) == (source.width(), source.height());
         let output: &frame::Video =
-            if source_format == target && (width, height) == (source.width(), source.height()) {
+            if unconverted {
                 source
             } else {
                 let key = (
@@ -98,6 +123,13 @@ impl Scaler {
             _ => 1,
         };
 
+        // The decoder's own frame is kept as it is and drawn from with its
+        // row padding; only a scaler's output (reused for the next frame)
+        // is copied out.
+        let held = unconverted
+            .then(|| HeldFrame::reference(source))
+            .flatten()
+            .map(std::sync::Arc::new);
         let mut planes = Vec::with_capacity(output.planes());
         for index in 0..output.planes() {
             let (plane_width, plane_height) =
@@ -109,13 +141,22 @@ impl Scaler {
             {
                 return Err(VideoProcessingError::FrameEmpty);
             }
+            if let Some(held) = &held {
+                planes.push(Plane {
+                    data: PlaneData::Frame(held.clone(), index),
+                    stride,
+                    width: plane_width,
+                    height: plane_height,
+                });
+                continue;
+            }
             // Drop FFmpeg's row padding so `stride == row` for consumers.
             let mut packed = Vec::with_capacity(row * plane_height as usize);
             for y in 0..plane_height as usize {
                 packed.extend_from_slice(&data[y * stride..y * stride + row]);
             }
             planes.push(Plane {
-                data: packed,
+                data: packed.into(),
                 stride: row,
                 width: plane_width,
                 height: plane_height,

@@ -11,13 +11,53 @@ use crate::types::VideoProcessingError;
 use crate::*;
 
 /// One plane of a [`ConvertedVideoFrame`]. Rows are `stride` bytes apart and
-/// `data.len() == stride * height`.
+/// `data.len() >= stride * (height - 1) + row bytes`.
 #[derive(Debug, Clone, Default)]
 pub struct Plane {
-    pub data: Vec<u8>,
+    pub data: PlaneData,
     pub stride: usize,
     pub width: u32,
     pub height: u32,
+}
+
+/// The bytes of a [`Plane`]: copied out, or still in the decoder's frame,
+/// which stays alive (by reference count, not copied) as long as this does.
+/// Frames that needed no conversion take the second way: no copy, no
+/// allocation per frame.
+#[derive(Clone)]
+pub enum PlaneData {
+    Owned(Vec<u8>),
+    #[cfg(feature = "ffmpeg")]
+    Frame(std::sync::Arc<ffmpeg::HeldFrame>, usize),
+}
+
+impl Default for PlaneData {
+    fn default() -> Self {
+        PlaneData::Owned(Vec::new())
+    }
+}
+
+impl From<Vec<u8>> for PlaneData {
+    fn from(bytes: Vec<u8>) -> Self {
+        PlaneData::Owned(bytes)
+    }
+}
+
+impl std::ops::Deref for PlaneData {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            PlaneData::Owned(bytes) => bytes,
+            #[cfg(feature = "ffmpeg")]
+            PlaneData::Frame(frame, index) => frame.plane(*index),
+        }
+    }
+}
+
+impl std::fmt::Debug for PlaneData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PlaneData({} bytes)", self.len())
+    }
 }
 
 /// A video frame copied out of the decoder into plain memory, safe to send to

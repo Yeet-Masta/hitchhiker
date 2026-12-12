@@ -182,6 +182,8 @@ struct Worker<'a> {
     audio: bool,
     last_video_pts: i64,
     next_audio_pts: i64,
+    /// Timestamp of the last video frame passed on, for the frame rate cap.
+    last_kept_pts: i64,
 }
 
 enum Flow {
@@ -350,6 +352,7 @@ impl<'a> Worker<'a> {
             audio,
             last_video_pts: 0,
             next_audio_pts: 0,
+            last_kept_pts: i64::MIN,
         };
         // A seek may have been requested while the input was still opening.
         worker.publish_serial();
@@ -414,6 +417,7 @@ impl<'a> Worker<'a> {
                         worker.skip_until_us = position_us - SEEK_TOLERANCE_US;
                         worker.last_video_pts = position_us;
                         worker.next_audio_pts = position_us;
+                        worker.last_kept_pts = i64::MIN;
                         at_end = false;
                     }
                     // An input that cannot seek keeps playing from where it
@@ -439,12 +443,13 @@ impl<'a> Worker<'a> {
                     // Frames between the keyframe a seek lands on and its
                     // target are decoded but not shown: the picture from
                     // before the seek stays up, held, until the target's.
-                    if pts < worker.skip_until_us {
+                    if pts < worker.skip_until_us || worker.over_frame_cap(pts) {
                         Flow::Continue
                     } else {
                         let source = frame.format();
-                        let direct = if zero_copy && source == PixelFormat::NV12 {
-                            worker.queue_on_gpu(pts, &mut frame, &mut importer)
+                        let wide = source == PixelFormat::P010LE;
+                        let direct = if zero_copy && (source == PixelFormat::NV12 || wide) {
+                            worker.queue_on_gpu(pts, &mut frame, &mut importer, wide)
                         } else {
                             None
                         };
@@ -511,6 +516,23 @@ impl<'a> Worker<'a> {
         }
     }
 
+    /// Whether the frame at `pts` comes too soon after the last one passed
+    /// on, with a frame rate cap set. Dropped here, before it is copied,
+    /// uploaded or drawn. An eighth of a frame's slack keeps 59.94 fps
+    /// timestamps from dropping every frame of a 30 fps cap's pair.
+    fn over_frame_cap(&mut self, pts: i64) -> bool {
+        let gap = self.shared.min_frame_gap_us();
+        if gap > 0
+            && self.last_kept_pts != i64::MIN
+            && pts > self.last_kept_pts
+            && pts - self.last_kept_pts < gap - gap / 8
+        {
+            return true;
+        }
+        self.last_kept_pts = pts;
+        false
+    }
+
     fn publish_serial(&self) {
         if self.video {
             self.shared.video_eof.store(false, Ordering::Release);
@@ -569,14 +591,14 @@ impl<'a> Worker<'a> {
         let mut planes = frame
             .planes
             .into_iter()
-            .map(|p| (p.data, p.width, p.height));
+            .map(|p| (p.data, p.width, p.height, p.stride as u32));
         let (Some(y), Some(u)) = (planes.next(), planes.next()) else {
             return Flow::Continue;
         };
         let v = match planes.next() {
             Some(v) if !interleaved => v,
             // The shader reads V from the second plane; this is never sampled.
-            _ => (vec![128], 1, 1),
+            _ => (vec![128].into(), 1, 1, 1),
         };
         let frame = VideoFrame {
             serial: self.serial,
@@ -586,6 +608,7 @@ impl<'a> Worker<'a> {
             height: frame.height,
             planes: [y, u, v],
             interleaved,
+            wide: false,
             gpu: None,
             matrix,
         };
@@ -603,6 +626,7 @@ impl<'a> Worker<'a> {
         pts_us: i64,
         frame: &mut gpu_video::VideoFrame,
         importer: &mut Option<zerocopy::Importer>,
+        wide: bool,
     ) -> Option<Flow> {
         let (luma, chroma) = (frame.get_gpu_plane(0)?, frame.get_gpu_plane(1)?);
         let source = match (luma.texture, chroma.texture) {
@@ -620,6 +644,12 @@ impl<'a> Worker<'a> {
                 },
             ]),
             (gpu_video::HWTexture::VAAPI { resource }, _) => zerocopy::Source::Vaapi(resource),
+            // Both planes are one slice of the decoder's texture array,
+            // whose number comes in `row_bytes`.
+            (gpu_video::HWTexture::D3D11 { resource }, _) => zerocopy::Source::D3d11 {
+                texture: resource,
+                slice: luma.row_bytes as u32,
+            },
             _ => return None,
         };
         let interop = source.interop();
@@ -631,12 +661,15 @@ impl<'a> Worker<'a> {
                 return None;
             }
             match &link.pool {
-                Some(pool) if (pool.width, pool.height, pool.interop) == (width, height, interop) => {
+                Some(pool)
+                    if (pool.width, pool.height, pool.interop, pool.wide)
+                        == (width, height, interop, wide) =>
+                {
                     pool.clone()
                 }
                 // The renderer makes one the next time it draws.
                 _ => {
-                    link.wanted = Some((width, height, interop));
+                    link.wanted = Some((width, height, interop, wide));
                     return None;
                 }
             }
@@ -684,8 +717,9 @@ impl<'a> Worker<'a> {
             pts_us,
             width,
             height,
-            planes: [(Vec::new(), 0, 0), (Vec::new(), 0, 0), (Vec::new(), 0, 0)],
+            planes: Default::default(),
             interleaved: true,
+            wide,
             gpu: Some(slot),
             matrix: color_matrix(frame.color_space(), frame.color_range(), height),
         };

@@ -13,9 +13,13 @@ use super::shared::{Shared, VideoFrame};
 use super::zerocopy;
 use crate::SurfaceEvent;
 
-/// How soon to look again while no frame is waiting to be shown (loading,
-/// buffering, or the queue ran dry).
+/// How soon to look again while playing but the next frame is not decoded
+/// yet: it is late, so show it as soon as it comes.
 const POLL_WITHOUT_FRAME: std::time::Duration = std::time::Duration::from_millis(10);
+/// How soon to look again while the clock is held (loading, seeking,
+/// buffering). Every look redraws the whole window; at 10 ms that was 100
+/// redraws a second of an unchanged picture.
+const POLL_WHILE_HELD: std::time::Duration = std::time::Duration::from_millis(40);
 /// The longest wait for a queued frame. Anything that changes when frames
 /// are due (a seek, pause, speed) arrives as a message, which redraws the
 /// window anyway; this only bounds very slow video.
@@ -72,10 +76,11 @@ impl shader::Program<SurfaceEvent> for Surface {
                 // Not capped at the poll interval: for 60 fps video that
                 // cut every 16.7 ms wait in two, and the first redraw had
                 // nothing new to show.
-                let wait = self
-                    .shared
-                    .next_due()
-                    .map_or(POLL_WITHOUT_FRAME, |due| due.min(LONGEST_WAIT));
+                let wait = match self.shared.next_due() {
+                    Some(due) => due.min(LONGEST_WAIT),
+                    None if self.shared.clock().is_running() => POLL_WITHOUT_FRAME,
+                    None => POLL_WHILE_HELD,
+                };
                 Some(Action::request_redraw_at(*now + wait))
             }
             _ => None,
@@ -340,14 +345,11 @@ impl Pipeline {
 
         if target.uploaded != frame.id {
             target.uploaded = frame.id;
-            for (index, (texture, (data, width, height))) in
-                target.textures.iter().zip(&frame.planes).enumerate()
+            for (texture, (data, width, height, stride)) in
+                target.textures.iter().zip(&frame.planes)
             {
-                let bytes_per_pixel = if frame.interleaved && index == 1 {
-                    2
-                } else {
-                    1
-                };
+                // Rows as the decoder laid them out, padding and all: wgpu
+                // skips it, so nothing repacks them first.
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture,
@@ -358,7 +360,7 @@ impl Pipeline {
                     data,
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
-                        bytes_per_row: Some(*width * bytes_per_pixel),
+                        bytes_per_row: Some(*stride),
                         rows_per_image: Some(*height),
                     },
                     wgpu::Extent3d {
@@ -385,7 +387,7 @@ impl Pipeline {
         };
         let linear = if self.linear_target { 1.0 } else { 0.0 };
         let values: [[f32; 4]; 4] = [
-            [sx, sy, linear, if frame.interleaved { 1.0 } else { 0.0 }],
+            [sx, sy, linear, if frame.wide { 2.0 } else if frame.interleaved { 1.0 } else { 0.0 }],
             frame.matrix[0],
             frame.matrix[1],
             frame.matrix[2],
@@ -405,17 +407,19 @@ impl Pipeline {
     /// Creates the textures the decode thread asked for, if it did.
     fn provide_shared_textures(&mut self, device: &wgpu::Device, shared: &Arc<Shared>) {
         let mut link = shared.gpu();
-        let Some((width, height, interop)) = link.wanted.filter(|_| !link.failed) else {
+        let Some((width, height, interop, wide)) = link.wanted.filter(|_| !link.failed) else {
             return;
         };
         if link
             .pool
             .as_ref()
-            .is_some_and(|pool| (pool.width, pool.height, pool.interop) == (width, height, interop))
+            .is_some_and(|pool| {
+                (pool.width, pool.height, pool.interop, pool.wide) == (width, height, interop, wide)
+            })
         {
             return;
         }
-        let textures = match zerocopy::Textures::create(device, width, height, interop) {
+        let textures = match zerocopy::Textures::create(device, width, height, interop, wide) {
             Ok(textures) => textures,
             Err(error) => {
                 log::info!("showing frames without copying is not possible: {error}");
@@ -523,7 +527,8 @@ impl Pipeline {
     /// Vulkan and logs when they are black.
     fn probe(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, surface: u64, slot: &zerocopy::Slot) {
         let Some(target) = self.shared_targets.get(&surface) else { return };
-        if target.textures.pool.id != slot.pool.id { return; }
+        // Plane views of one Direct3D image cannot be copied from.
+        if target.textures.pool.id != slot.pool.id || slot.pool.interop == zerocopy::Interop::D3d11 { return; }
         let Some(textures) = target.textures.slots.get(slot.index) else { return };
         let index = slot.index;
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -593,7 +598,7 @@ impl Pipeline {
 
     fn create_target(&self, device: &wgpu::Device, frame: &VideoFrame) -> Target {
         let textures = [0, 1, 2].map(|i| {
-            let (_, width, height) = frame.planes[i];
+            let (_, width, height, _) = frame.planes[i];
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("hh-player yuv plane"),
                 size: wgpu::Extent3d {

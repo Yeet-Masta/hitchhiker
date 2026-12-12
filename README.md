@@ -179,10 +179,10 @@ package subject to the GPL's terms for redistribution (offering the
 corresponding source among them); an LGPL build of FFmpeg avoids that if you
 plan to hand the package to others.
 
-With an NVIDIA GPU, the log should say `showing WxH frames without copying
-them through system memory` a moment after a video starts. If it says the
-renderer is not running on Vulkan, run with `set WGPU_BACKEND=vulkan`. Other
-GPUs decode in hardware (D3D11) and copy frames, as on Linux.
+The log should say `showing WxH frames without copying them through system
+memory` a moment after a video starts: NVIDIA cards share frames through
+CUDA, others (Intel, AMD) through Direct3D 11 textures. If it says the
+renderer is not running on Vulkan, run with `set WGPU_BACKEND=vulkan`.
 
 ### Optional: the GStreamer backend
 
@@ -304,9 +304,8 @@ saving to playlists, the Share tab.
 
 ## Next steps
 
-1. Run the VA-API zero-copy path on real Intel and AMD Linux machines.
-   On Windows, Intel and AMD GPUs decode through D3D11VA; zero-copy there
-   would share D3D11 textures with Vulkan.
+1. Run the VA-API zero-copy path (8-bit and 10-bit) on real Intel and AMD
+   Linux machines.
 2. Saving videos to the account's playlists, and the Share tab.
 3. Subscribed state on channel pages, not just watch pages.
 

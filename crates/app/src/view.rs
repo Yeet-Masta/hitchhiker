@@ -938,6 +938,12 @@ impl App {
                         selected: index == self.watch_state.stream,
                         on_press: Some(Message::SelectQuality(index)),
                     })
+                    .chain([controls::MenuEntry {
+                        // Halves the copying and drawing of 60 fps video.
+                        label: "30 fps max (saves battery)".into(),
+                        selected: self.settings.max_30fps,
+                        on_press: Some(Message::ToggleMax30Fps),
+                    }])
                     .collect(),
             )),
             Some(PlayerMenu::Captions) => Some(controls::menu("Subtitles", self.caption_entries())),

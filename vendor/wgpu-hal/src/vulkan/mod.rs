@@ -963,6 +963,9 @@ pub struct Texture {
     format: wgt::TextureFormat,
     copy_size: crate::CopyExtent,
     identity: ResourceIdentity<vk::Image>,
+    /// hitchhiker: views of this texture see only this aspect of the image
+    /// (one plane of a multi-planar image; see `Device::texture_plane_from_raw`).
+    view_aspect: Option<vk::ImageAspectFlags>,
 }
 
 impl crate::DynTexture for Texture {}

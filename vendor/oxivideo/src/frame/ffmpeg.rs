@@ -269,6 +269,10 @@ impl VideoFrameInterface for FfmpegVideoFrame {
         if self.avframe.format() == Pixel::VAAPI && plane < 2 {
             return unsafe { self.vaapi_plane(plane) };
         }
+        #[cfg(target_os = "windows")]
+        if self.avframe.format() == Pixel::D3D11 && plane < 2 {
+            return unsafe { self.d3d11_plane(plane) };
+        }
         if self.avframe.format() != Pixel::CUDA || plane >= 2 { return None; }
         unsafe {
             use ffmpeg_next::ffi::*;
@@ -355,8 +359,32 @@ mod mac_ffi {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 impl FfmpegVideoFrame {
+    /// Both planes of a Direct3D 11 frame are one slice of a texture array:
+    /// `data[0]` is the `ID3D11Texture2D`, `data[1]` the slice, which goes in
+    /// `row_bytes` (a texture has no row stride to give). The context is the
+    /// `AVD3D11VADeviceContext`, with the device and its lock.
+    #[cfg(target_os = "windows")]
+    unsafe fn d3d11_plane(&self, plane: usize) -> Option<GpuPlane> {
+        use ffmpeg_next::ffi::*;
+        let frame = unsafe { &*self.avframe.as_ptr() };
+        if frame.hw_frames_ctx.is_null() || frame.data[0].is_null() { return None; }
+        let frames = unsafe { (*frame.hw_frames_ctx).data } as *const AVHWFramesContext;
+        if frames.is_null() || unsafe { (*frames).device_ctx.is_null() } { return None; }
+        let hwctx = unsafe { (*(*frames).device_ctx).hwctx };
+        if hwctx.is_null() { return None; }
+        let shift = if plane == 0 { 0 } else { 1 };
+        Some(GpuPlane {
+            texture: HWTexture::D3D11 { resource: frame.data[0] as *mut std::ffi::c_void },
+            row_bytes: frame.data[1] as usize,
+            width: (frame.width as u32 + shift) >> shift,
+            height: (frame.height as u32 + shift) >> shift,
+            device_context: hwctx,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
     /// Both planes of a VA-API frame are the one `VASurfaceID` in `data[3]`;
     /// the context is the `VADisplay` it belongs to.
     unsafe fn vaapi_plane(&self, plane: usize) -> Option<GpuPlane> {

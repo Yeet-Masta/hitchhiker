@@ -17,13 +17,15 @@ pub struct GpuPlane {
     /// `CUdeviceptr` of the plane's first byte; for `HWTexture::VAAPI` it is
     /// the frame's `VASurfaceID`, the same for both planes.
     pub texture: HWTexture,
-    /// Bytes from the start of one row to the start of the next.
+    /// Bytes from the start of one row to the start of the next. For
+    /// `HWTexture::D3D11`, the frame's slice of the texture array instead.
     pub row_bytes: usize,
     /// Size of the plane in pixels.
     pub width: u32,
     pub height: u32,
     /// The API context the memory belongs to (for CUDA, the `CUcontext`,
-    /// which must be current to touch it; for VA-API, the `VADisplay`).
+    /// which must be current to touch it; for VA-API, the `VADisplay`; for
+    /// Direct3D 11, the `AVD3D11VADeviceContext`).
     pub device_context: *mut std::ffi::c_void,
 }
 

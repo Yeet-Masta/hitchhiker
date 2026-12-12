@@ -24,6 +24,18 @@
 //! slot in one allocation, and exports that; the decode thread wraps it in a
 //! VA surface and has the video processor (VPP) copy each decoded frame in.
 //!
+//! With Direct3D 11 (Intel, AMD on Windows; NVIDIA when told to) it runs the
+//! other way round, because Direct3D cannot open memory Vulkan made: the
+//! renderer makes Direct3D textures on its own card, shares them by NT
+//! handle and imports them into Vulkan, each plane seen through a view of
+//! its own; the decode thread opens the same textures on the decoder's
+//! device and copies each frame's slice of the decoder's texture array in.
+//!
+//! 10-bit frames (P010) go every way too. Their 16-bit samples are viewed as
+//! pairs of bytes (luma as `Rg8Unorm`, chroma as `Rgba8Unorm`), which needs
+//! no wgpu feature; the shader puts each pair back together. Filtering the
+//! bytes apart and joining them after is exact, because both are linear.
+//!
 //! Anything else, and any failure along the way, leaves playback on the
 //! copying path.
 
@@ -58,6 +70,7 @@ pub(super) type ShareHandle = ();
 pub(super) enum Interop {
     Cuda,
     Vaapi,
+    D3d11,
 }
 
 /// The memory of one plane's texture, as CUDA needs to see it.
@@ -90,6 +103,10 @@ enum Memory {
     /// Luma, then chroma.
     Cuda(Vec<[Plane; 2]>),
     Dmabuf(Vec<Dmabuf>),
+    /// Per slot, the NT handle of its Direct3D texture, kept open for the
+    /// decode thread to open the texture by.
+    #[cfg(windows)]
+    D3d11(Vec<ShareHandle>),
 }
 
 /// The decode thread's view of a set of textures: which slots are free and
@@ -99,6 +116,8 @@ pub(super) struct Pool {
     pub width: u32,
     pub height: u32,
     pub interop: Interop,
+    /// 10-bit (P010) rather than 8-bit (NV12) samples.
+    pub wide: bool,
     memory: Memory,
     free: Mutex<VecDeque<usize>>,
 }
@@ -135,8 +154,9 @@ impl Pool {
 /// What the renderer and the decode thread tell each other.
 #[derive(Default)]
 pub(super) struct Link {
-    /// Frame size the decoder would like a pool for, and who fills it.
-    pub wanted: Option<(u32, u32, Interop)>,
+    /// Frame size the decoder would like a pool for, who fills it, and
+    /// whether its samples are 10-bit.
+    pub wanted: Option<(u32, u32, Interop, bool)>,
     pub pool: Option<Arc<Pool>>,
     /// Set by whichever side found zero-copy impossible; ends the attempts.
     pub failed: bool,
@@ -172,15 +192,18 @@ impl Textures {
         width: u32,
         height: u32,
         interop: Interop,
+        wide: bool,
     ) -> Result<Self, String> {
         match interop {
             #[cfg(any(target_os = "linux", windows))]
-            Interop::Cuda => Self::create_for_cuda(device, width, height),
+            Interop::Cuda => Self::create_for_cuda(device, width, height, wide),
             #[cfg(target_os = "linux")]
-            Interop::Vaapi => dmabuf::create(device, width, height),
+            Interop::Vaapi => dmabuf::create(device, width, height, wide),
+            #[cfg(windows)]
+            Interop::D3d11 => d3d11::create(device, width, height, wide),
             #[allow(unreachable_patterns)]
             _ => {
-                let _ = (device, width, height);
+                let _ = (device, width, height, wide);
                 Err(format!("zero-copy display with {interop:?} is not implemented here"))
             }
         }
@@ -193,6 +216,7 @@ impl Textures {
         device: &iced::wgpu::Device,
         width: u32,
         height: u32,
+        wide: bool,
     ) -> Result<Self, String> {
         use ash::vk;
         use iced::wgpu;
@@ -209,22 +233,12 @@ impl Textures {
             vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32,
         );
 
-        // Chroma is half size in both directions, rounded up.
+        // Chroma is half size in both directions, rounded up. 10-bit
+        // samples take two bytes each (see the module notes).
+        let [luma, chroma] = plane_formats(wide);
         let sizes = [
-            (
-                width,
-                height,
-                1u32,
-                vk::Format::R8_UNORM,
-                wgpu::TextureFormat::R8Unorm,
-            ),
-            (
-                width.div_ceil(2),
-                height.div_ceil(2),
-                2,
-                vk::Format::R8G8_UNORM,
-                wgpu::TextureFormat::Rg8Unorm,
-            ),
+            (width, height, luma.0, luma.1, luma.2),
+            (width.div_ceil(2), height.div_ceil(2), chroma.0, chroma.1, chroma.2),
         ];
 
         // SAFETY: the handles taken from wgpu's device are used only while
@@ -443,6 +457,7 @@ impl Textures {
                     width,
                     height,
                     interop: Interop::Cuda,
+                    wide,
                     memory: Memory::Cuda(planes),
                     free: Mutex::new((0..SLOTS).collect()),
                 }),
@@ -468,6 +483,8 @@ pub(super) enum Source {
     Cuda([CudaPlane; 2]),
     /// A `VASurfaceID`, both planes in one.
     Vaapi(u32),
+    /// An `ID3D11Texture2D` array and the frame's slice of it.
+    D3d11 { texture: *mut std::ffi::c_void, slice: u32 },
 }
 
 impl Source {
@@ -475,7 +492,27 @@ impl Source {
         match self {
             Source::Cuda(_) => Interop::Cuda,
             Source::Vaapi(_) => Interop::Vaapi,
+            Source::D3d11 { .. } => Interop::D3d11,
         }
+    }
+}
+
+/// Per plane (luma, chroma): bytes per texel, and the Vulkan and wgpu
+/// formats of the plane's texture.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+fn plane_formats(wide: bool) -> [(u32, ash::vk::Format, iced::wgpu::TextureFormat); 2] {
+    use ash::vk::Format;
+    use iced::wgpu::TextureFormat;
+    if wide {
+        [
+            (2, Format::R8G8_UNORM, TextureFormat::Rg8Unorm),
+            (4, Format::R8G8B8A8_UNORM, TextureFormat::Rgba8Unorm),
+        ]
+    } else {
+        [
+            (1, Format::R8_UNORM, TextureFormat::R8Unorm),
+            (2, Format::R8G8_UNORM, TextureFormat::Rg8Unorm),
+        ]
     }
 }
 
@@ -486,17 +523,21 @@ pub(super) enum Importer {
     Cuda(cuda::Importer),
     #[cfg(target_os = "linux")]
     Vaapi(vaapi::Importer),
+    #[cfg(windows)]
+    D3d11(d3d11::Importer),
 }
 
 impl Importer {
     /// Imports every texture of `pool` into `context`: the decoder's
-    /// `CUcontext`, or its `VADisplay`.
+    /// `CUcontext`, its `VADisplay`, or its `AVD3D11VADeviceContext`.
     pub fn new(pool: &Arc<Pool>, context: *mut std::ffi::c_void) -> Result<Self, String> {
         match pool.interop {
             #[cfg(any(target_os = "linux", windows))]
             Interop::Cuda => cuda::Importer::new(pool, context).map(Importer::Cuda),
             #[cfg(target_os = "linux")]
             Interop::Vaapi => vaapi::Importer::new(pool, context).map(Importer::Vaapi),
+            #[cfg(windows)]
+            Interop::D3d11 => d3d11::Importer::new(pool, context).map(Importer::D3d11),
             #[allow(unreachable_patterns)]
             interop => {
                 let _ = context;
@@ -511,6 +552,8 @@ impl Importer {
             Importer::Cuda(ref importer) => importer.pool_id(),
             #[cfg(target_os = "linux")]
             Importer::Vaapi(ref importer) => importer.pool_id(),
+            #[cfg(windows)]
+            Importer::D3d11(ref importer) => importer.pool_id(),
         }
     }
 
@@ -522,6 +565,10 @@ impl Importer {
             (Importer::Cuda(importer), Source::Cuda(planes)) => importer.copy(index, planes),
             #[cfg(target_os = "linux")]
             (Importer::Vaapi(importer), Source::Vaapi(surface)) => importer.copy(index, surface),
+            #[cfg(windows)]
+            (Importer::D3d11(importer), Source::D3d11 { texture, slice }) => {
+                importer.copy(index, texture, slice)
+            }
             #[allow(unreachable_patterns)]
             _ => Err("the frame is not from the pool's decoder API".to_owned()),
         }
@@ -954,7 +1001,7 @@ mod dmabuf {
     use ash::vk;
     use iced::wgpu;
 
-    use super::{Dmabuf, Interop, Memory, Pool, Textures, NEXT_POOL_ID, SLOTS};
+    use super::{plane_formats, Dmabuf, Interop, Memory, Pool, Textures, NEXT_POOL_ID, SLOTS};
 
     /// A slot's allocation, freed once both of its images are gone.
     struct Allocation {
@@ -970,18 +1017,19 @@ mod dmabuf {
         }
     }
 
-    pub(super) fn create(device: &wgpu::Device, width: u32, height: u32) -> Result<Textures, String> {
+    pub(super) fn create(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        wide: bool,
+    ) -> Result<Textures, String> {
         let handle_type = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
         // Chroma is half size in both directions, rounded up.
+        let [luma, chroma] = plane_formats(wide);
         let planes = [
-            (width, height, vk::Format::R8_UNORM, wgpu::TextureFormat::R8Unorm),
-            (
-                width.div_ceil(2),
-                height.div_ceil(2),
-                vk::Format::R8G8_UNORM,
-                wgpu::TextureFormat::Rg8Unorm,
-            ),
+            (width, height, luma.1, luma.2),
+            (width.div_ceil(2), height.div_ceil(2), chroma.1, chroma.2),
         ];
 
         // SAFETY: as in `Textures::create_for_cuda`: wgpu's handles are used
@@ -1201,6 +1249,7 @@ mod dmabuf {
                     width,
                     height,
                     interop: Interop::Vaapi,
+                    wide,
                     memory: Memory::Dmabuf(buffers),
                     free: Mutex::new((0..SLOTS).collect()),
                 }),
@@ -1228,6 +1277,7 @@ mod vaapi {
     type Id = c_uint;
 
     const VA_RT_FORMAT_YUV420: c_uint = 0x1;
+    const VA_RT_FORMAT_YUV420_10: c_uint = 0x100;
     const VA_PROFILE_NONE: c_int = -1;
     const VA_ENTRYPOINT_VIDEO_PROC: c_int = 10;
     const VA_PROGRESSIVE: c_int = 0x1;
@@ -1240,6 +1290,8 @@ mod vaapi {
     const VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2: c_int = 0x4000_0000;
     /// `VA_FOURCC_NV12`, which is also `DRM_FORMAT_NV12`.
     const NV12: u32 = u32::from_le_bytes(*b"NV12");
+    /// `VA_FOURCC_P010`, also `DRM_FORMAT_P010`.
+    const P010: u32 = u32::from_le_bytes(*b"P010");
     const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
     #[repr(C)]
@@ -1402,6 +1454,7 @@ mod vaapi {
         pool_id: u64,
         width: u32,
         height: u32,
+        wide: bool,
         /// One per slot.
         surfaces: Vec<Id>,
         config: Option<Id>,
@@ -1421,6 +1474,7 @@ mod vaapi {
                 pool_id: pool.id,
                 width: pool.width,
                 height: pool.height,
+                wide: pool.wide,
                 surfaces: Vec::with_capacity(buffers.len()),
                 config: None,
                 context: None,
@@ -1479,8 +1533,9 @@ mod vaapi {
             let narrow = |value: u64| {
                 u32::try_from(value).map_err(|_| "dma-buf layout out of range".to_owned())
             };
+            let fourcc = if self.wide { P010 } else { NV12 };
             let mut descriptor = PrimeDescriptor {
-                fourcc: NV12,
+                fourcc,
                 width: self.width,
                 height: self.height,
                 num_objects: 1,
@@ -1493,7 +1548,7 @@ mod vaapi {
                 modifier: DRM_FORMAT_MOD_LINEAR,
             };
             descriptor.layers[0] = PrimeLayer {
-                drm_format: NV12,
+                drm_format: fourcc,
                 num_planes: 2,
                 object_index: [0; 4],
                 offset: [narrow(buffer.offsets[0])?, narrow(buffer.offsets[1])?, 0, 0],
@@ -1529,7 +1584,7 @@ mod vaapi {
                 unsafe {
                     (self.api.create_surfaces)(
                         self.display,
-                        VA_RT_FORMAT_YUV420,
+                        if self.wide { VA_RT_FORMAT_YUV420_10 } else { VA_RT_FORMAT_YUV420 },
                         self.width,
                         self.height,
                         &mut surface,
@@ -1618,6 +1673,477 @@ mod vaapi {
                         self.surfaces.len() as c_int,
                     );
                 }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod d3d11 {
+    //! Direct3D 11 frames into the Vulkan renderer. Direct3D cannot open
+    //! memory Vulkan allocated, so the renderer makes the shared textures in
+    //! Direct3D, on a device of its own on the same card, and imports them;
+    //! the decode thread opens them on the decoder's device by NT handle.
+
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::sync::{Arc, Mutex};
+
+    use ash::vk;
+    use iced::wgpu;
+    use windows::core::{Interface, PCWSTR};
+    use windows::Win32::Foundation::{HANDLE, HMODULE, LUID};
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4, IDXGIResource1,
+        DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE,
+    };
+
+    use super::{plane_formats, Interop, Memory, Pool, ShareHandle, Textures, NEXT_POOL_ID, SLOTS};
+
+    /// The start of FFmpeg's `AVD3D11VADeviceContext` (hwcontext_d3d11va.h).
+    #[repr(C)]
+    struct DeviceContext {
+        device: *mut c_void,
+        device_context: *mut c_void,
+        video_device: *mut c_void,
+        video_context: *mut c_void,
+        lock: Option<unsafe extern "C" fn(*mut c_void)>,
+        unlock: Option<unsafe extern "C" fn(*mut c_void)>,
+        lock_ctx: *mut c_void,
+    }
+
+    /// A Direct3D object handed between threads. Direct3D 11 devices and
+    /// resources are free-threaded; only the immediate context is not, and
+    /// it is used under the decoder's lock.
+    struct Com<T>(T);
+    // SAFETY: see above.
+    unsafe impl<T> Send for Com<T> {}
+    unsafe impl<T> Sync for Com<T> {}
+
+    /// NV12 and P010 need even sizes.
+    fn even(value: u32) -> u32 {
+        value.div_ceil(2) * 2
+    }
+
+    fn formats(wide: bool) -> (DXGI_FORMAT, vk::Format) {
+        if wide {
+            (DXGI_FORMAT_P010, vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16)
+        } else {
+            (DXGI_FORMAT_NV12, vk::Format::G8_B8R8_2PLANE_420_UNORM)
+        }
+    }
+
+    /// An imported image, its memory and the Direct3D texture behind them,
+    /// released once the textures of both planes are gone.
+    struct Image {
+        device: ash::Device,
+        image: vk::Image,
+        memory: vk::DeviceMemory,
+        _texture: Com<ID3D11Texture2D>,
+    }
+
+    impl Drop for Image {
+        fn drop(&mut self) {
+            // SAFETY: the plane textures held the last references and wgpu
+            // is done with them.
+            unsafe {
+                self.device.destroy_image(self.image, None);
+                self.device.free_memory(self.memory, None);
+            }
+        }
+    }
+
+    pub(super) fn create(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        wide: bool,
+    ) -> Result<Textures, String> {
+        let handle_type = vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE;
+        let (dxgi_format, vk_format) = formats(wide);
+        let (texture_width, texture_height) = (even(width), even(height));
+        let usage = vk::ImageUsageFlags::SAMPLED;
+        let flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
+
+        // SAFETY: as in `Textures::create_for_cuda`: wgpu's handles are used
+        // while `hal` is alive, and every object made here goes to wgpu with
+        // a callback that destroys it.
+        unsafe {
+            let hal = device
+                .as_hal::<wgpu::hal::api::Vulkan>()
+                .ok_or("the renderer is not running on Vulkan")?;
+            if !hal
+                .enabled_device_extensions()
+                .contains(&ash::khr::external_memory_win32::NAME)
+            {
+                return Err("the Vulkan driver cannot import Direct3D textures".to_owned());
+            }
+            let raw = hal.raw_device().clone();
+            let instance = hal.shared_instance().raw_instance();
+            let physical = hal.raw_physical_device();
+            let import = ash::khr::external_memory_win32::Device::new(instance, &raw);
+            let memory_types = instance.get_physical_device_memory_properties(physical);
+
+            // Can the driver import such a texture at all?
+            let mut external_info =
+                vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle_type);
+            let format_info = vk::PhysicalDeviceImageFormatInfo2::default()
+                .format(vk_format)
+                .ty(vk::ImageType::TYPE_2D)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(usage)
+                .flags(flags)
+                .push_next(&mut external_info);
+            let mut external_properties = vk::ExternalImageFormatProperties::default();
+            let mut properties =
+                vk::ImageFormatProperties2::default().push_next(&mut external_properties);
+            instance
+                .get_physical_device_image_format_properties2(physical, &format_info, &mut properties)
+                .map_err(|e| format!("Direct3D {dxgi_format:?} textures cannot be imported: {e}"))?;
+            if !external_properties
+                .external_memory_properties
+                .external_memory_features
+                .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+            {
+                return Err("the Vulkan driver cannot import Direct3D video textures".to_owned());
+            }
+
+            // A Direct3D device on the renderer's own card, found by LUID.
+            let mut id = vk::PhysicalDeviceIDProperties::default();
+            let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+            instance.get_physical_device_properties2(physical, &mut properties2);
+            if id.device_luid_valid == 0 {
+                return Err("the Vulkan driver does not name its graphics card".to_owned());
+            }
+            let luid = LUID {
+                LowPart: u32::from_le_bytes(id.device_luid[..4].try_into().unwrap_or_default()),
+                HighPart: i32::from_le_bytes(id.device_luid[4..].try_into().unwrap_or_default()),
+            };
+            let factory: IDXGIFactory4 =
+                CreateDXGIFactory1().map_err(|e| format!("no DXGI factory: {e}"))?;
+            let adapter: IDXGIAdapter = factory
+                .EnumAdapterByLuid(luid)
+                .map_err(|e| format!("the renderer's card is not a DXGI adapter: {e}"))?;
+            let mut d3d = None;
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_FLAG(0),
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                None,
+            )
+            .map_err(|e| format!("could not open Direct3D 11 on the renderer's card: {e}"))?;
+            let d3d = d3d.ok_or("Direct3D 11 gave no device")?;
+
+            let [luma, chroma] = plane_formats(wide);
+            let planes = [
+                (texture_width, texture_height, luma.2, vk::ImageAspectFlags::PLANE_0),
+                (texture_width / 2, texture_height / 2, chroma.2, vk::ImageAspectFlags::PLANE_1),
+            ];
+            let mut slots = Vec::with_capacity(SLOTS);
+            let mut handles = Vec::with_capacity(SLOTS);
+            for _ in 0..SLOTS {
+                let description = D3D11_TEXTURE2D_DESC {
+                    Width: texture_width,
+                    Height: texture_height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: dxgi_format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0)
+                        as u32,
+                };
+                let mut texture = None;
+                d3d.CreateTexture2D(&description, None, Some(&mut texture))
+                    .map_err(|e| format!("could not create a shared Direct3D texture: {e}"))?;
+                let texture = texture.ok_or("Direct3D gave no texture")?;
+                let handle = texture
+                    .cast::<IDXGIResource1>()
+                    .and_then(|resource| {
+                        resource.CreateSharedHandle(
+                            None,
+                            (DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE).0,
+                            PCWSTR::null(),
+                        )
+                    })
+                    .map_err(|e| format!("could not share a Direct3D texture: {e}"))?;
+                // Ours to close; importing into Vulkan does not take it.
+                let handle = ShareHandle::from_raw_handle(handle.0 as _);
+
+                let mut external =
+                    vk::ExternalMemoryImageCreateInfo::default().handle_types(handle_type);
+                let info = vk::ImageCreateInfo::default()
+                    .flags(flags)
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk_format)
+                    .extent(vk::Extent3D {
+                        width: texture_width,
+                        height: texture_height,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(usage)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED)
+                    .push_next(&mut external);
+                let image = raw
+                    .create_image(&info, None)
+                    .map_err(|e| format!("could not create an image for a Direct3D texture: {e}"))?;
+                let requirements = raw.get_image_memory_requirements(image);
+                let mut handle_properties = vk::MemoryWin32HandlePropertiesKHR::default();
+                let importable = import
+                    .get_memory_win32_handle_properties(
+                        handle_type,
+                        handle.as_raw_handle() as vk::HANDLE,
+                        &mut handle_properties,
+                    )
+                    .map(|()| handle_properties.memory_type_bits)
+                    .unwrap_or(u32::MAX);
+                let fits = requirements.memory_type_bits & importable;
+                let fitting = |index: &u32| fits & (1 << index) != 0;
+                let memory_type = (0..memory_types.memory_type_count)
+                    .filter(fitting)
+                    .find(|index| {
+                        memory_types.memory_types[*index as usize]
+                            .property_flags
+                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    })
+                    .or_else(|| (0..memory_types.memory_type_count).find(fitting));
+                let Some(memory_type) = memory_type else {
+                    raw.destroy_image(image, None);
+                    return Err("no memory type fits an imported Direct3D texture".to_owned());
+                };
+                let mut import_info = vk::ImportMemoryWin32HandleInfoKHR::default()
+                    .handle_type(handle_type)
+                    .handle(handle.as_raw_handle() as vk::HANDLE);
+                let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+                let allocate = vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(memory_type)
+                    .push_next(&mut import_info)
+                    .push_next(&mut dedicated);
+                let memory = match raw.allocate_memory(&allocate, None) {
+                    Ok(memory) => memory,
+                    Err(e) => {
+                        raw.destroy_image(image, None);
+                        return Err(format!("could not import a Direct3D texture: {e}"));
+                    }
+                };
+                let owner = Arc::new(Image {
+                    device: raw.clone(),
+                    image,
+                    memory,
+                    _texture: Com(texture),
+                });
+                raw.bind_image_memory(image, memory, 0)
+                    .map_err(|e| format!("could not bind an imported Direct3D texture: {e}"))?;
+
+                let mut textures = Vec::with_capacity(2);
+                for (plane_width, plane_height, format, aspect) in planes {
+                    let size = wgpu::Extent3d {
+                        width: plane_width,
+                        height: plane_height,
+                        depth_or_array_layers: 1,
+                    };
+                    let release = {
+                        let owner = owner.clone();
+                        move || drop(owner)
+                    };
+                    let hal_texture = hal.texture_plane_from_raw(
+                        image,
+                        &wgpu::hal::TextureDescriptor {
+                            label: Some("hh-player Direct3D plane"),
+                            size,
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format,
+                            usage: wgpu::TextureUses::RESOURCE,
+                            memory_flags: wgpu::hal::MemoryFlags::empty(),
+                            view_formats: Vec::new(),
+                        },
+                        aspect,
+                        Some(Box::new(release)),
+                    );
+                    textures.push(device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+                        hal_texture,
+                        &wgpu::TextureDescriptor {
+                            label: Some("hh-player Direct3D plane"),
+                            size,
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                        },
+                    ));
+                }
+                drop(owner);
+                let Ok(textures) = <[wgpu::Texture; 2]>::try_from(textures) else {
+                    return Err("internal error building a texture slot".to_owned());
+                };
+                slots.push(textures);
+                handles.push(handle);
+            }
+
+            Ok(Textures {
+                pool: Arc::new(Pool {
+                    id: NEXT_POOL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    width,
+                    height,
+                    interop: Interop::D3d11,
+                    wide,
+                    memory: Memory::D3d11(handles),
+                    free: Mutex::new((0..SLOTS).collect()),
+                }),
+                slots,
+            })
+        }
+    }
+
+    /// The pool's textures opened on the decoder's device. Stays on the
+    /// decode thread.
+    pub(in super::super) struct Importer {
+        context: *const DeviceContext,
+        immediate: ID3D11DeviceContext,
+        pool_id: u64,
+        /// Size of the copy: the textures' size.
+        width: u32,
+        height: u32,
+        textures: Vec<ID3D11Texture2D>,
+        /// Signalled once the GPU has done the copies issued before it.
+        done: ID3D11Query,
+    }
+
+    impl Importer {
+        pub fn new(pool: &Arc<Pool>, context: *mut c_void) -> Result<Self, String> {
+            let Memory::D3d11(handles) = &pool.memory else {
+                return Err("the pool is not for Direct3D 11".to_owned());
+            };
+            let context = context as *const DeviceContext;
+            // SAFETY: `context` is the decoder's live device context, whose
+            // device and immediate context outlive the decoder's frames.
+            unsafe {
+                let device = ID3D11Device::from_raw_borrowed(&(*context).device)
+                    .ok_or("the decoder has no Direct3D device")?;
+                let immediate = ID3D11DeviceContext::from_raw_borrowed(&(*context).device_context)
+                    .ok_or("the decoder has no Direct3D context")?
+                    .clone();
+                let device1: ID3D11Device1 = device
+                    .cast()
+                    .map_err(|e| format!("the decoder's Direct3D device is too old: {e}"))?;
+                let textures = handles
+                    .iter()
+                    .map(|handle| {
+                        device1
+                            .OpenSharedResource1::<ID3D11Texture2D>(HANDLE(handle.as_raw_handle() as _))
+                            .map_err(|e| format!("could not open a shared texture on the decoder's card: {e}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut done = None;
+                device
+                    .CreateQuery(
+                        &D3D11_QUERY_DESC {
+                            Query: D3D11_QUERY_EVENT,
+                            MiscFlags: 0,
+                        },
+                        Some(&mut done),
+                    )
+                    .map_err(|e| format!("could not create a Direct3D query: {e}"))?;
+                Ok(Self {
+                    context,
+                    immediate,
+                    pool_id: pool.id,
+                    width: even(pool.width),
+                    height: even(pool.height),
+                    textures,
+                    done: done.ok_or("Direct3D gave no query")?,
+                })
+            }
+        }
+
+        pub fn pool_id(&self) -> u64 {
+            self.pool_id
+        }
+
+        /// Runs `work` on the immediate context under the decoder's lock.
+        fn locked<T>(&self, work: impl FnOnce(&ID3D11DeviceContext) -> T) -> T {
+            // SAFETY: the lock functions and their argument come from the
+            // decoder's live device context.
+            unsafe {
+                let context = &*self.context;
+                if let Some(lock) = context.lock {
+                    lock(context.lock_ctx);
+                }
+                let result = work(&self.immediate);
+                if let Some(unlock) = context.unlock {
+                    unlock(context.lock_ctx);
+                }
+                result
+            }
+        }
+
+        /// Copies slice `slice` of the decoder's texture array `source` into
+        /// slot `index`, and waits until the GPU has done it.
+        pub fn copy(&mut self, index: usize, source: *mut c_void, slice: u32) -> Result<(), String> {
+            let target = self.textures.get(index).ok_or("no such texture slot")?;
+            // SAFETY: `source` is the live texture of the frame being shown.
+            let source = unsafe { ID3D11Texture2D::from_raw_borrowed(&source) }
+                .ok_or("the frame has no texture")?;
+            let region = D3D11_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: self.width,
+                bottom: self.height,
+                back: 1,
+            };
+            self.locked(|context| unsafe {
+                // Decoder textures have one mip level: slice = subresource.
+                context.CopySubresourceRegion(target, 0, 0, 0, 0, source, slice, Some(&region));
+                context.End(&self.done);
+                context.Flush();
+            });
+            // As with CUDA: the renderer must not sample the slot before the
+            // copy has landed.
+            let started = std::time::Instant::now();
+            loop {
+                // An event query writes TRUE once done (S_OK); until then it
+                // returns S_FALSE and leaves the value alone.
+                // A Win32 `BOOL`.
+                let mut finished: i32 = 0;
+                self.locked(|context| unsafe {
+                    context.GetData(
+                        &self.done,
+                        Some((&mut finished as *mut i32).cast()),
+                        std::mem::size_of::<i32>() as u32,
+                        D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+                    )
+                })
+                .map_err(|e| format!("waiting for a frame copy failed: {e}"))?;
+                if finished != 0 {
+                    return Ok(());
+                }
+                if started.elapsed() > std::time::Duration::from_secs(1) {
+                    return Err("a frame copy did not finish".to_owned());
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
             }
         }
     }

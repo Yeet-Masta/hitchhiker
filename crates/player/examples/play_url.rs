@@ -8,7 +8,8 @@
 //!
 //! Doubles as a smoke test: `HH_QUIT_AFTER_SECS=8` exits after that long and
 //! prints the final state, `HH_SEEK_TO_SECS=3` seeks there two seconds in,
-//! and `HH_REPLAY=1` presses play once when the stream has ended.
+//! `HH_REPLAY=1` presses play once when the stream has ended, and
+//! `HH_MAX_FPS=30` caps the frames shown a second.
 
 use std::time::Duration;
 
@@ -61,6 +62,7 @@ impl App {
             None => MediaSource::muxed(url),
         };
         let mut player = hh_player::default_backend();
+        player.set_max_fps(std::env::var("HH_MAX_FPS").ok().and_then(|s| s.parse().ok()));
         let last_event = match player.load(source) {
             Ok(()) => "loading".to_owned(),
             Err(e) => e.to_string(),

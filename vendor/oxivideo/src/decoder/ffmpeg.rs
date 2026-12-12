@@ -616,14 +616,31 @@ impl FfmpegDecoder {
         let mut ctx = codec::context::Context::from_parameters(stream.parameters())?;
         Ok(match stream.parameters().medium() {
             media::Type::Video => {
-                let codec = ffmpeg_next::decoder::find(ctx.id()).ok_or(VideoProcessingError::DecoderNotFound)?;
+                let default_codec = ffmpeg_next::decoder::find(ctx.id()).ok_or(VideoProcessingError::DecoderNotFound)?;
+                let mut codec = default_codec;
 
                 let mut hardware = false;
                 if let Some(gpu_index) = self.open_options.gpu_index {
                     let own = |key: &str| self.open_options.custom_options.get(key).map(String::as_str);
 
+                    // FFmpeg's first decoder for a codec may have no hardware
+                    // path at all: for AV1 it is libdav1d, so AV1 always
+                    // decoded on the CPU. Take the codec's decoder that can
+                    // use a hardware device instead (FFmpeg's own `av1`).
+                    if !has_hw_device_config(unsafe { codec.as_ptr() }) {
+                        if let Some(capable) = hardware_capable_decoder(ctx.id()) {
+                            log::debug!("using the {} decoder instead of {}, for hardware decoding", capable.name(), codec.name());
+                            codec = capable;
+                        }
+                    }
+
                     let hw = crate::support::ffmpeg_hw::init_device_for_decoding(gpu_index, unsafe { codec.as_ptr() }, &mut ctx, own("hwaccel_device"), own("hwaccel"), own("hwaccel_options"))?;
                     hardware = hw.1 != ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE;
+                    // Such a decoder may decode nothing without hardware
+                    // (FFmpeg's `av1` cannot): back to the default one.
+                    if !hardware {
+                        codec = default_codec;
+                    }
                 }
 
                 // A hardware decoder does the work itself; frame threads on
@@ -864,6 +881,33 @@ impl FfmpegDecoder {
 
 /// Reads a whole (small) resource through FFmpeg's own I/O, with the same
 /// protocol options as the input.
+/// Whether `codec` can decode through a hardware device context.
+fn has_hw_device_config(codec: *const ffi::AVCodec) -> bool {
+    (0..).map_while(|i| {
+        let config = unsafe { ffi::avcodec_get_hw_config(codec, i) };
+        (!config.is_null()).then(|| unsafe { &*config })
+    }).any(|config| config.methods & ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32 != 0
+        && config.device_type != ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE)
+}
+
+/// FFmpeg's own decoder for `id` that can use a hardware device, if any.
+/// Wrappers around a vendor's API (`av1_cuvid`, `av1_qsv`) are left out:
+/// they hand out frames the rest of this crate does not expect.
+fn hardware_capable_decoder(id: codec::Id) -> Option<ffmpeg_next::Codec> {
+    let raw_id: ffi::AVCodecID = id.into();
+    let mut opaque = std::ptr::null_mut();
+    loop {
+        let codec = unsafe { ffi::av_codec_iterate(&mut opaque) };
+        if codec.is_null() { return None; }
+        let c = unsafe { &*codec };
+        if unsafe { ffi::av_codec_is_decoder(codec) } == 0 || c.id != raw_id { continue; }
+        if c.capabilities & (ffi::AV_CODEC_CAP_HARDWARE | ffi::AV_CODEC_CAP_EXPERIMENTAL) as i32 != 0 { continue; }
+        if !has_hw_device_config(codec) { continue; }
+        let name = unsafe { std::ffi::CStr::from_ptr(c.name) }.to_str().ok()?;
+        return ffmpeg_next::decoder::find_by_name(name);
+    }
+}
+
 fn read_url(url: &str, options: &[(String, String)]) -> Option<Vec<u8>> {
     let mut dictionary = Dictionary::new();
     for (k, v) in options { dictionary.set(k, v); }

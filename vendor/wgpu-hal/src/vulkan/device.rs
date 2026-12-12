@@ -655,7 +655,32 @@ impl super::Device {
             format: desc.format,
             copy_size: desc.copy_extent(),
             identity,
+            view_aspect: None,
         }
+    }
+
+    /// hitchhiker: like [`Self::texture_from_raw`], for one plane of a
+    /// multi-planar image (NV12, P010) created with `MUTABLE_FORMAT`. `desc`
+    /// describes the plane (its size, and a format of the plane's layout such
+    /// as `R8Unorm` or `Rg8Unorm`); views made of the texture see only
+    /// `plane` (`PLANE_0` or `PLANE_1`). Barriers name the colour aspect,
+    /// which covers every plane of an image that is not disjoint. Lets an
+    /// imported video frame be sampled plane by plane without wgpu's NV12
+    /// feature, which the renderer's device was created without.
+    ///
+    /// # Safety
+    ///
+    /// As for `texture_from_raw`; the image must not be disjoint.
+    pub unsafe fn texture_plane_from_raw(
+        &self,
+        vk_image: vk::Image,
+        desc: &crate::TextureDescriptor,
+        plane: vk::ImageAspectFlags,
+        drop_callback: Option<crate::DropCallback>,
+    ) -> super::Texture {
+        let mut texture = unsafe { self.texture_from_raw(vk_image, desc, drop_callback) };
+        texture.view_aspect = Some(plane);
+        texture
     }
 
     #[cfg(windows)]
@@ -830,6 +855,7 @@ impl super::Device {
             format: desc.format,
             copy_size: image.copy_size,
             identity,
+            view_aspect: None,
         })
     }
 
@@ -1317,6 +1343,7 @@ impl crate::Device for super::Device {
             format: desc.format,
             copy_size: image.copy_size,
             identity,
+            view_aspect: None,
         })
     }
     unsafe fn destroy_texture(&self, texture: super::Texture) {
@@ -1344,7 +1371,10 @@ impl crate::Device for super::Device {
         texture: &super::Texture,
         desc: &crate::TextureViewDescriptor,
     ) -> Result<super::TextureView, crate::DeviceError> {
-        let subresource_range = conv::map_subresource_range(&desc.range, texture.format);
+        let mut subresource_range = conv::map_subresource_range(&desc.range, texture.format);
+        if let Some(aspect) = texture.view_aspect {
+            subresource_range.aspect_mask = aspect;
+        }
         let raw_format = self.shared.private_caps.map_texture_format(desc.format);
         let mut vk_info = vk::ImageViewCreateInfo::default()
             .flags(vk::ImageViewCreateFlags::empty())

@@ -13,7 +13,7 @@ default = ["oxivideo"]
 gstreamer = ["dep:iced_video_player", "dep:url", "dep:gst", "dep:gst-app"]
 # `OxiVideoBackend`: our oxivideo fork (FFmpeg decoding) plus cpal for sound.
 # Needs the FFmpeg development packages and libclang at build time.
-oxivideo = ["dep:gpu-video", "dep:cpal", "dep:ash", "dep:libloading"]
+oxivideo = ["dep:gpu-video", "dep:cpal", "dep:ash", "dep:libloading", "dep:windows"]
 
 [dependencies]
 iced = { workspace = true }
@@ -34,3 +34,8 @@ cpal = { version = "0.17", optional = true }
 # driver library, which is only there on machines with an NVIDIA GPU.
 ash = { version = "0.38", optional = true }
 libloading = { version = "0.8", optional = true }
+
+# Direct3D 11 frames shared with the Vulkan renderer (zerocopy.rs, Windows).
+# The version gpu-video already builds.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }

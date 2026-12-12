@@ -49,6 +49,11 @@ pub use backend::oxi::OxiVideoBackend;
 /// the cadence at which loading, buffering and position changes become visible.
 pub const TICK_INTERVAL: Duration = Duration::from_millis(100);
 
+/// How often to tick while nothing plays (paused, ended, failed). Each tick
+/// redraws the window, so ticking at [`TICK_INTERVAL`] then keeps the
+/// graphics card busy for a still picture.
+pub const IDLE_TICK_INTERVAL: Duration = Duration::from_secs(1);
+
 /// What to play.
 ///
 /// YouTube serves either a single muxed file (audio and video together, low
@@ -234,6 +239,12 @@ pub trait VideoBackend {
     /// Plays at `speed` times normal, at the same pitch. Backends that
     /// cannot change speed ignore this.
     fn set_speed(&mut self, _speed: f64) {}
+
+    /// Shows at most `fps` frames a second (`None`: every frame), dropping
+    /// the rest before they are copied or drawn. For battery: 60 fps video
+    /// then costs about half the copying and drawing. Applies at once and
+    /// to everything loaded later. Backends that cannot ignore it.
+    fn set_max_fps(&mut self, _fps: Option<u32>) {}
     fn speed(&self) -> f64 {
         1.0
     }

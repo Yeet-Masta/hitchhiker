@@ -121,7 +121,21 @@ close). The Windows half has been type-checked but not yet run.
    on every frame is copied GPU to GPU into a free pair and queued as a slot
    number; the surface draws that slot's textures.
 
-Frames until the pool exists, 10-bit frames, and everything after any failure
+With Direct3D 11 (Windows, a card that is not NVIDIA's) it runs the other way
+round, since Direct3D cannot open memory Vulkan allocated: the surface makes
+shared NV12 (or P010) textures with Direct3D on its own card, found by LUID,
+imports them into Vulkan, and samples each plane through a view of its own
+(`texture_plane_from_raw`, added to the vendored wgpu-hal, because iced
+creates the device without wgpu's NV12 feature). The decode thread opens the
+same textures on the decoder's device and copies each frame's slice of the
+decoder's texture array in.
+
+10-bit frames (P010) take every path too: their 16-bit samples are viewed as
+byte pairs (`Rg8Unorm` luma, `Rgba8Unorm` chroma), which needs no wgpu
+feature, and the shader joins each pair. Filtering the bytes apart and
+joining them after is exact, both steps being linear.
+
+Frames until the pool exists, and everything after any failure
 take the copying path, so the feature can only ever fall back, not break
 playback. `HH_ZEROCOPY=off` disables it. A slot returns to the pool when its
 frame is dropped and rests for a few frames before reuse, because the GPU may
@@ -150,6 +164,13 @@ Against upstream `e45ca79`, on branch `player`:
   the card the player draws on is not an NVIDIA one, it decodes on that card
   (Direct3D 11 on Windows, VA-API on Linux), so frames do not cross between
   two cards.
+- With hardware decoding, a codec whose first FFmpeg decoder has no hardware
+  path (AV1: libdav1d) uses the one that has (FFmpeg's `av1`), and goes back
+  to the first when no device opens.
+- `VideoConverter` keeps a frame that needs no conversion by reference and
+  hands its planes on with their row padding (`PlaneData::Frame`): no copy
+  and no allocation per frame; the surface uploads the padded rows as they
+  are.
 - Hardware decoders run without frame threads, and frames report
   `is_hardware()` and expose their GPU memory through `get_gpu_plane()`.
 - `Decoder::duration_us`, `util::set_backend_log_level`, and a working demo

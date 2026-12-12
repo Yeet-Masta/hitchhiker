@@ -4,7 +4,9 @@
 struct Uniforms {
     // xy: size of the picture as a fraction of the bounds.
     // z: 1.0 when the render target expects linear colour.
-    // w: 1.0 when tex_u holds U and V interleaved (NV12) and tex_v is unused.
+    // w: 1.0 when tex_u holds U and V interleaved (NV12) and tex_v is unused;
+    // 2.0 for P010 seen as bytes: tex_y's r and g are the low and high
+    // bytes of luma, tex_u's rg and ba those of U and V.
     scale: vec4<f32>,
     // rgb[i] = dot(rows[i].xyz, yuv) + rows[i].w
     row_r: vec4<f32>,
@@ -49,13 +51,24 @@ fn to_linear(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let luma = textureSample(tex_y, tex_sampler, in.uv);
     let chroma = textureSample(tex_u, tex_sampler, in.uv);
     let planar_v = textureSample(tex_v, tex_sampler, in.uv).r;
-    let yuv = vec3<f32>(
-        textureSample(tex_y, tex_sampler, in.uv).r,
+    var yuv = vec3<f32>(
+        luma.r,
         chroma.r,
         select(planar_v, chroma.g, uniforms.scale.w > 0.5),
     );
+    if uniforms.scale.w > 1.5 {
+        // A 10-bit code c sits in a 16-bit sample as c * 64; (lo + 256 hi)
+        // / 256 with bytes read as 0..1 gives c / 1020, the scale 8-bit
+        // samples have (c / 4 / 255), so the matrix serves both.
+        yuv = vec3<f32>(
+            luma.r + 256.0 * luma.g,
+            chroma.r + 256.0 * chroma.g,
+            chroma.b + 256.0 * chroma.a,
+        ) / 256.0;
+    }
     var rgb = vec3<f32>(
         dot(uniforms.row_r.xyz, yuv) + uniforms.row_r.w,
         dot(uniforms.row_g.xyz, yuv) + uniforms.row_g.w,
