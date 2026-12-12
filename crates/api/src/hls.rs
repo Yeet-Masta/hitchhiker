@@ -172,13 +172,7 @@ pub(crate) fn variants(playlist: &str, max_height: u32) -> Vec<Variant> {
             .and_then(|f| f.parse::<f32>().ok())
             .map_or(0, |f| f.round() as u32);
         let codecs = attrs.get("CODECS").copied().unwrap_or_default();
-        let codec_rank = if codecs.contains("avc1") {
-            2
-        } else if codecs.contains("vp09") {
-            1
-        } else {
-            0
-        };
+        let codec_rank = crate::codec_rank(codecs);
         let bandwidth = attrs
             .get("BANDWIDTH")
             .and_then(|b| b.parse().ok())

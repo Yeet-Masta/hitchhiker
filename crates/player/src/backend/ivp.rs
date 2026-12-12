@@ -126,6 +126,8 @@ impl VideoBackend for IcedVideoPlayerBackend {
             manifest_variants: false,
             // Seeking a pipeline that is still prerolling can stall it.
             start_position: false,
+            // Whatever playbin picks; usually software.
+            hardware_decoding: false,
         }
     }
 

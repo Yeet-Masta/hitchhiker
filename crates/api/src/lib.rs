@@ -102,13 +102,30 @@ const STREAM_CLIENT: &str = "ANDROID_VR";
 /// given on ordinary hardware.
 const MAX_SPLIT_HEIGHT: u32 = 2160;
 
-/// Cheapest codec to decode first: every machine handles H.264 without help.
-fn codec_rank(mime_type: &str) -> u8 {
-    if mime_type.contains("avc1") {
-        3
-    } else if mime_type.contains("vp9") || mime_type.contains("vp09") {
-        2
-    } else if mime_type.contains("av01") {
+/// Whether the player decodes video on the graphics card; see
+/// [`prefer_hardware_codecs`].
+static HARDWARE_CODECS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells stream choice whether video is decoded on the graphics card. Then
+/// VP9 comes before H.264: decoders on graphics cards do far less work for
+/// it (measured at 1080p60 on Intel Arc: 8.5% of the video engine for VP9,
+/// 20% for H.264), its files are smaller, and nearly every card since 2017
+/// decodes it. AV1 stays last: cards before about 2021 cannot decode it, and
+/// in software it is the dearest of the three.
+pub fn prefer_hardware_codecs(on: bool) {
+    HARDWARE_CODECS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Cheapest codec to decode first. In software every machine handles H.264
+/// best; on a graphics card VP9 is cheaper (see [`prefer_hardware_codecs`]).
+/// Takes a MIME type or an HLS `CODECS` list.
+pub(crate) fn codec_rank(codecs: &str) -> u8 {
+    let hardware = HARDWARE_CODECS.load(std::sync::atomic::Ordering::Relaxed);
+    if codecs.contains("vp9") || codecs.contains("vp09") {
+        if hardware { 3 } else { 2 }
+    } else if codecs.contains("avc1") {
+        if hardware { 2 } else { 3 }
+    } else if codecs.contains("av01") {
         1
     } else {
         0

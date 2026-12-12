@@ -160,7 +160,7 @@ fn decode_where_drawn(options: &mut HashMap<String, String>, shared: &Shared) {
     let _ = (options, shared);
 }
 
-fn hardware_decoding_wanted() -> bool {
+pub(super) fn hardware_decoding_wanted() -> bool {
     !matches!(
         std::env::var(HWDEC_ENV)
             .unwrap_or_default()

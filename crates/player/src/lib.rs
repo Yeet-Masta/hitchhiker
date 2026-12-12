@@ -54,6 +54,11 @@ pub const TICK_INTERVAL: Duration = Duration::from_millis(100);
 /// graphics card busy for a still picture.
 pub const IDLE_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How often to tick while playing. The video redraws itself; a tick also
+/// redraws the whole window, and at [`TICK_INTERVAL`] that added a sixth on
+/// top of 60 fps video. This is how often browsers update a video's time.
+pub const PLAYING_TICK_INTERVAL: Duration = Duration::from_millis(250);
+
 /// What to play.
 ///
 /// YouTube serves either a single muxed file (audio and video together, low
@@ -108,6 +113,9 @@ pub struct Capabilities {
     /// [`load_at`](VideoBackend::load_at) starts at the position it is
     /// given, without first showing the start of the media.
     pub start_position: bool,
+    /// Decodes video on the graphics card, where codecs cost differently
+    /// than in software (VP9 is cheaper than H.264 there).
+    pub hardware_decoding: bool,
 }
 
 /// The single source of truth for "what is the player doing right now".

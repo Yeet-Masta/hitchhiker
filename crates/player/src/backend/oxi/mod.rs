@@ -147,6 +147,7 @@ impl VideoBackend for OxiVideoBackend {
             adaptive_manifests: true,
             manifest_variants: true,
             start_position: true,
+            hardware_decoding: worker::hardware_decoding_wanted(),
         }
     }
 

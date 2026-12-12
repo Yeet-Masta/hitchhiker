@@ -517,6 +517,7 @@ impl App {
             player.set_volume(volume);
         }
         log::info!("video backend: {}", player.name());
+        hh_api::prefer_hardware_codecs(player.capabilities().hardware_decoding);
 
         hh_ui::theme::set_dark(options.dark.unwrap_or(settings.dark));
         hh_ui::theme::set_skin(options.skin.unwrap_or(settings.skin));
@@ -656,8 +657,12 @@ impl App {
                     | hh_player::PlaybackState::Ended
                     | hh_player::PlaybackState::Failed(_)
             ) && self.options.screenshot.is_none();
+            let playing = self.player.state() == hh_player::PlaybackState::Playing
+                && self.options.screenshot.is_none();
             let interval = if idle {
                 hh_player::IDLE_TICK_INTERVAL
+            } else if playing {
+                hh_player::PLAYING_TICK_INTERVAL
             } else {
                 hh_player::TICK_INTERVAL
             };
