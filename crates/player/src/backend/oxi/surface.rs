@@ -14,8 +14,12 @@ use super::zerocopy;
 use crate::SurfaceEvent;
 
 /// How soon to look again while no frame is waiting to be shown (loading,
-/// buffering, or the queue ran dry), and the longest wait between redraws.
+/// buffering, or the queue ran dry).
 const POLL_WITHOUT_FRAME: std::time::Duration = std::time::Duration::from_millis(10);
+/// The longest wait for a queued frame. Anything that changes when frames
+/// are due (a seek, pause, speed) arrives as a message, which redraws the
+/// window anyway; this only bounds very slow video.
+const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// PCI vendor id of the graphics card the surface draws on, known once the
 /// first surface has drawn. The decode thread reads it to decode on the same
@@ -65,11 +69,13 @@ impl shader::Program<SurfaceEvent> for Surface {
             Event::Window(window::Event::RedrawRequested(now))
                 if !self.shared.paused.load(Ordering::Relaxed) =>
             {
+                // Not capped at the poll interval: for 60 fps video that
+                // cut every 16.7 ms wait in two, and the first redraw had
+                // nothing new to show.
                 let wait = self
                     .shared
                     .next_due()
-                    .unwrap_or(POLL_WITHOUT_FRAME)
-                    .min(POLL_WITHOUT_FRAME);
+                    .map_or(POLL_WITHOUT_FRAME, |due| due.min(LONGEST_WAIT));
                 Some(Action::request_redraw_at(*now + wait))
             }
             _ => None,
