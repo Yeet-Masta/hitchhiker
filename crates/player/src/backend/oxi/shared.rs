@@ -434,19 +434,28 @@ impl Shared {
     /// redraw then rather than at every refresh of the display. `None` when
     /// that is not known: nothing queued, or the clock is held (loading,
     /// seeking, buffering), and the caller should look again soon.
+    ///
+    /// Frames already due do not count: the surface asks while handling a
+    /// redraw, and that redraw's `present` is about to show them. Counting
+    /// one asked for another redraw at once, so the window was drawn at
+    /// every refresh of the display (165 times a second for 60 fps video).
     pub fn next_due(&self) -> Option<Duration> {
         let clock = self.clock();
         if !clock.is_running() {
             return None;
         }
         let position = clock.position_us();
+        let rate = clock.rate();
         drop(clock);
         let serial = self.serial();
         let queue = lock(&self.video);
-        let next = queue.frames.iter().find(|f| f.serial == serial)?;
-        Some(Duration::from_micros(
-            next.pts_us.saturating_sub(position).max(0) as u64,
-        ))
+        let next = queue
+            .frames
+            .iter()
+            .find(|f| f.serial == serial && f.pts_us > position)?;
+        // Media time to wall time, at the playback speed.
+        let wait_us = (next.pts_us - position) as f64 / rate.max(0.01);
+        Some(Duration::from_micros(wait_us as u64))
     }
 
     // ---- audio ---------------------------------------------------------

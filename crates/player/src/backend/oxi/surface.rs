@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use iced::wgpu;
 use iced::widget::shader::{self, Action, Viewport};
@@ -16,6 +16,31 @@ use crate::SurfaceEvent;
 /// How soon to look again while no frame is waiting to be shown (loading,
 /// buffering, or the queue ran dry), and the longest wait between redraws.
 const POLL_WITHOUT_FRAME: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// PCI vendor id of the graphics card the surface draws on, known once the
+/// first surface has drawn. The decode thread reads it to decode on the same
+/// card (see `worker`).
+pub(super) static RENDER_VENDOR: OnceLock<u32> = OnceLock::new();
+
+/// The vendor of `device`'s graphics card, where the renderer runs on Vulkan.
+fn vendor_of(device: &wgpu::Device) -> Option<u32> {
+    #[cfg(any(target_os = "linux", windows))]
+    // SAFETY: reads the physical device's properties while `hal` keeps the
+    // device alive; Vulkan allows that from any thread.
+    unsafe {
+        let hal = device.as_hal::<wgpu::hal::api::Vulkan>()?;
+        let properties = hal
+            .shared_instance()
+            .raw_instance()
+            .get_physical_device_properties(hal.raw_physical_device());
+        Some(properties.vendor_id)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = device;
+        None
+    }
+}
 
 pub(super) struct Surface {
     pub shared: Arc<Shared>,
@@ -173,6 +198,9 @@ const UNIFORM_BYTES: usize = 4 * 4 * 4;
 
 impl shader::Pipeline for Pipeline {
     fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        if let Some(vendor) = vendor_of(device) {
+            let _ = RENDER_VENDOR.set(vendor);
+        }
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("hh-player yuv shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("yuv.wgsl").into()),

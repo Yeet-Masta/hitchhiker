@@ -145,6 +145,11 @@ Against upstream `e45ca79`, on branch `player`:
   turn decoded frames into interleaved `f32` and plain pixel planes.
 - `DecoderOptions::read_ahead_bytes` demuxes ahead of the decoder on its own
   thread, so a network wait no longer stops the output of frames.
+- `hwaccel` and `hwaccel_options` pick the hardware decoder type and the device
+  (`d3d11va`, `vendor_id=0x8086`) instead of always trying CUDA first. When
+  the card the player draws on is not an NVIDIA one, it decodes on that card
+  (Direct3D 11 on Windows, VA-API on Linux), so frames do not cross between
+  two cards.
 - Hardware decoders run without frame threads, and frames report
   `is_hardware()` and expose their GPU memory through `get_gpu_plane()`.
 - `Decoder::duration_us`, `util::set_backend_log_level`, and a working demo

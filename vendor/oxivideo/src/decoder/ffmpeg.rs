@@ -620,9 +620,9 @@ impl FfmpegDecoder {
 
                 let mut hardware = false;
                 if let Some(gpu_index) = self.open_options.gpu_index {
-                    let hwaccel_device = self.open_options.custom_options.get("hwaccel_device").cloned();
+                    let own = |key: &str| self.open_options.custom_options.get(key).map(String::as_str);
 
-                    let hw = crate::support::ffmpeg_hw::init_device_for_decoding(gpu_index, unsafe { codec.as_ptr() }, &mut ctx, hwaccel_device.as_deref())?;
+                    let hw = crate::support::ffmpeg_hw::init_device_for_decoding(gpu_index, unsafe { codec.as_ptr() }, &mut ctx, own("hwaccel_device"), own("hwaccel"), own("hwaccel_options"))?;
                     hardware = hw.1 != ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE;
                 }
 
@@ -705,7 +705,7 @@ impl FfmpegDecoder {
         ffmpeg_next::init()?;
 
         // Options meant for this crate rather than for FFmpeg's demuxer.
-        const OWN_OPTIONS: &[&str] = &["filename", "threads", "hwaccel_device"];
+        const OWN_OPTIONS: &[&str] = &["filename", "threads", "hwaccel_device", "hwaccel", "hwaccel_options"];
 
         let seek_abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut options_avdict = Dictionary::new();

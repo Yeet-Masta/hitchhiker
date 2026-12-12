@@ -15,7 +15,10 @@ pub struct DecoderOptions {
     pub gpu_index: Option<usize>,
     /// Passed to the backend. For FFmpeg these are demuxer/protocol options
     /// (`user_agent`, `reconnect`, ...), plus `threads` (decoder threads,
-    /// `0` = one per core) and `hwaccel_device`.
+    /// `0` = one per core), `hwaccel_device`, `hwaccel` (the hardware device
+    /// type to try first, e.g. `d3d11va`; CUDA otherwise) and
+    /// `hwaccel_options` (`key=value,...` for that device, e.g.
+    /// `vendor_id=0x8086`).
     pub custom_options: HashMap<String, String>,
     /// Set to `true` from any thread to abort blocking I/O. The call that was
     /// blocked then fails; the decoder should be dropped afterwards.

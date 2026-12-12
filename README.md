@@ -93,13 +93,21 @@ without mouse movement; the keyboard does not bring it back.
 Requirements:
 
 - Rust 1.88 or newer
-- FFmpeg 7.1 to 9.x development files and libclang
+- FFmpeg 9.x development files (shared libraries) and libclang, on Windows
+  and Linux alike; 7.1 is the oldest that builds
 - ALSA development files on Linux (sound output)
 
+On Linux, use the distribution's FFmpeg packages only where they are 9.x;
+Ubuntu 24.04, for one, ships 6.1, which does not build. Otherwise unpack a
+shared FFmpeg 9.x build with development files (a `linux64-gpl-shared`
+build from BtbN/FFmpeg-Builds, or your own with `--enable-shared
+--enable-vaapi`) and point pkg-config and the loader at it:
+
 ```sh
-# Debian / Ubuntu
-sudo apt install libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev \
-  libavdevice-dev libswscale-dev libswresample-dev libclang-dev libasound2-dev
+# Debian / Ubuntu: everything but FFmpeg
+sudo apt install pkg-config libclang-dev libasound2-dev libva-dev
+export PKG_CONFIG_PATH=$HOME/ffmpeg9/lib/pkgconfig
+export LD_LIBRARY_PATH=$HOME/ffmpeg9/lib
 ```
 
 The oxivideo fork is expected in `vendor/oxivideo` (branch `player` of the
@@ -120,7 +128,7 @@ runs slower.
 
 ### Windows
 
-Built and played on Windows 11 (NVIDIA RTX 4050 laptop, FFmpeg 8 from
+Built and played on Windows 11 (NVIDIA RTX 4050 laptop, FFmpeg 9.1 from
 gyan.dev in `C:\ffmpeg`), zero-copy display included.
 
 1. Rust with the MSVC toolchain (<https://rustup.rs>), and Visual Studio
@@ -128,7 +136,7 @@ gyan.dev in `C:\ffmpeg`), zero-copy display included.
 2. LLVM, which generates the FFmpeg bindings:
    `winget install LLVM.LLVM`, then set `LIBCLANG_PATH` to its `bin` folder
    (usually `C:\Program Files\LLVM\bin`).
-3. A **shared** FFmpeg 8 build with development files (`include`, `lib`,
+3. A **shared** FFmpeg 9.x build with development files (`include`, `lib`,
    `bin`), for example the "full-shared" release build from gyan.dev or a
    `win64-gpl-shared` build from BtbN/FFmpeg-Builds. Unpack it, set
    `FFMPEG_DIR` to that folder, and add its `bin` folder to `PATH` so the

@@ -105,6 +105,61 @@ pub(super) fn spawn(
 /// Environment variable that turns hardware decoding off (`off`, `0`, `no`).
 const HWDEC_ENV: &str = "HH_HWDEC";
 
+/// PCI vendor id of NVIDIA, whose cards decode through CUDA.
+#[cfg(any(target_os = "linux", windows))]
+const NVIDIA: u32 = 0x10de;
+/// Longest wait for the surface to report the card it draws on before
+/// decoding starts without knowing it.
+#[cfg(any(target_os = "linux", windows))]
+const RENDER_GPU_WAIT: Duration = Duration::from_secs(3);
+/// FFmpeg's decoder for a card that is not NVIDIA's, on this platform. Both
+/// take the card's PCI vendor as `vendor_id`.
+#[cfg(windows)]
+const OTHER_VENDOR_HWACCEL: &str = "d3d11va";
+#[cfg(target_os = "linux")]
+const OTHER_VENDOR_HWACCEL: &str = "vaapi";
+
+/// Has the hardware decoder run on the graphics card the surface draws on.
+///
+/// The decoder tries CUDA first. On a laptop that draws on its integrated
+/// card but also has an NVIDIA one, video was decoded on the NVIDIA card,
+/// where zero-copy display cannot reach the textures of the other card: every
+/// frame was downloaded to system memory and uploaded again, keeping both
+/// cards busy. When the drawing card is not NVIDIA, decoding on it instead
+/// (Direct3D 11 on Windows, VA-API on Linux) keeps the frame on one card and
+/// lets the NVIDIA card sleep. On Linux that also opens the VA-API zero-copy
+/// path; on Windows a copy remains, but an integrated card's memory is system
+/// memory, so it is cheap.
+fn decode_where_drawn(options: &mut HashMap<String, String>, shared: &Shared) {
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        use std::time::Instant;
+        let deadline = Instant::now() + RENDER_GPU_WAIT;
+        let vendor = loop {
+            if let Some(vendor) = super::surface::RENDER_VENDOR.get() {
+                break Some(*vendor);
+            }
+            if shared.interrupted() || Instant::now() >= deadline {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        match vendor {
+            Some(vendor) if vendor != NVIDIA => {
+                log::info!(
+                    "decoding with {OTHER_VENDOR_HWACCEL} on the card that draws (vendor {vendor:#06x})"
+                );
+                options.insert("hwaccel".to_owned(), OTHER_VENDOR_HWACCEL.to_owned());
+                options.insert("hwaccel_options".to_owned(), format!("vendor_id={vendor:#06x}"));
+            }
+            Some(_) => {}
+            None => log::debug!("the card that draws is not known yet; decoding where FFmpeg prefers"),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = (options, shared);
+}
+
 fn hardware_decoding_wanted() -> bool {
     !matches!(
         std::env::var(HWDEC_ENV)
@@ -173,6 +228,10 @@ impl<'a> Worker<'a> {
             // Not `http_multiple=0` for HLS, though one connection made far
             // seeks a little quicker: with it FFmpeg 9.1's HLS demuxer can
             // fail `av_assert0(v->input)` and abort the process.
+        }
+
+        if hardware {
+            decode_where_drawn(&mut options, shared);
         }
 
         if input.max_height.is_some() || input.url.contains(".m3u8") {

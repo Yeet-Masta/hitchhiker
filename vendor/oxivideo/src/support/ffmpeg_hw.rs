@@ -25,12 +25,28 @@ pub struct HWDevice {
 }
 impl HWDevice {
     pub fn from_type(type_: DeviceType, device_name: Option<&str>) -> Result<Self, crate::VideoProcessingError> {
-        log::debug!("HWDevice::from_type {type_:?}, device: {device_name:?}");
+        Self::from_type_with(type_, device_name, None)
+    }
+
+    /// `options` are FFmpeg's device options as `key=value` pairs separated
+    /// by commas, as after the device in `-init_hw_device`; for example
+    /// `vendor_id=0x8086` picks a d3d11va adapter by its vendor.
+    pub fn from_type_with(type_: DeviceType, device_name: Option<&str>, options: Option<&str>) -> Result<Self, crate::VideoProcessingError> {
+        log::debug!("HWDevice::from_type {type_:?}, device: {device_name:?}, options: {options:?}");
         unsafe {
             let dev = device_name.and_then(|x| if x.is_empty() { None } else { CString::new(x).ok() });
 
+            let mut dict: *mut ffi::AVDictionary = ptr::null_mut();
+            for pair in options.unwrap_or_default().split(',') {
+                let Some((key, value)) = pair.split_once('=') else { continue };
+                if let (Ok(key), Ok(value)) = (CString::new(key.trim()), CString::new(value.trim())) {
+                    ffi::av_dict_set(&mut dict, key.as_ptr(), value.as_ptr(), 0);
+                }
+            }
+
             let mut device_ref = ptr::null_mut();
-            let err = ffi::av_hwdevice_ctx_create(&mut device_ref, type_, dev.as_ref().map_or(ptr::null(), |x| x.as_ptr()), ptr::null_mut(), 0);
+            let err = ffi::av_hwdevice_ctx_create(&mut device_ref, type_, dev.as_ref().map_or(ptr::null(), |x| x.as_ptr()), dict, 0);
+            ffi::av_dict_free(&mut dict);
             if err >= 0 && !device_ref.is_null() {
                 Ok(Self {
                     type_,
@@ -117,7 +133,9 @@ pub unsafe fn pix_formats_to_vec(formats: *const ffi::AVPixelFormat) -> Vec<form
     ret
 }
 
-pub fn init_device_for_decoding(index: usize, codec: *const ffi::AVCodec, decoder_ctx: &mut codec::context::Context, device: Option<&str>) -> Result<(usize, ffi::AVHWDeviceType, String, Option<ffi::AVPixelFormat>), crate::VideoProcessingError> {
+/// `prefer` names a device type (`d3d11va`, `cuda`, ...) to try first; without it CUDA goes first.
+/// `options` are passed to the device as in [`HWDevice::from_type_with`].
+pub fn init_device_for_decoding(index: usize, codec: *const ffi::AVCodec, decoder_ctx: &mut codec::context::Context, device: Option<&str>, prefer: Option<&str>, options: Option<&str>) -> Result<(usize, ffi::AVHWDeviceType, String, Option<ffi::AVPixelFormat>), crate::VideoProcessingError> {
     let mut decoders = Vec::<(usize, ffi::AVHWDeviceType)>::new();
 
     for i in 0..20 {
@@ -128,10 +146,15 @@ pub fn init_device_for_decoding(index: usize, codec: *const ffi::AVCodec, decode
             }
         }
     }
-    if let Some(pos) = decoders.iter().position(|(_, type_)| *type_ == ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA) {
-        // Move CUDA to first position
-        let cuda = decoders.remove(pos);
-        decoders.insert(0, cuda);
+    let first = prefer
+        .and_then(|name| CString::new(name).ok())
+        .map(|name| unsafe { ffi::av_hwdevice_find_type_by_name(name.as_ptr()) })
+        .filter(|type_| *type_ != ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE)
+        .unwrap_or(ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA);
+    if let Some(pos) = decoders.iter().position(|(_, type_)| *type_ == first) {
+        // Move the preferred type (CUDA unless asked otherwise) to first position
+        let preferred = decoders.remove(pos);
+        decoders.insert(0, preferred);
     }
 
     //log::debug!("Available decoders: {decoders:?}");
@@ -154,13 +177,17 @@ pub fn init_device_for_decoding(index: usize, codec: *const ffi::AVCodec, decode
             // ::log::debug!("[dec] codec type {:?} {}", type_, i);
             let mut devices = DEVICES.lock();
             let mut device_hash = 0;
-            if let Some(dev_name) = device {
+            // Options apply to the preferred type only; another type would not know them.
+            let options = options.filter(|_| type_ == first && prefer.is_some());
+            if device.is_some() || options.is_some() {
                 let mut hasher = crc32fast::Hasher::new();
-                hasher.update(dev_name.as_bytes());
+                hasher.update(device.unwrap_or_default().as_bytes());
+                hasher.update(b"\0");
+                hasher.update(options.unwrap_or_default().as_bytes());
                 device_hash = hasher.finalize() as u64;
             }
             if let Entry::Vacant(e) = devices.entry(type_ as u64 + device_hash) {
-                if let Ok(dev) = HWDevice::from_type(type_, device) {
+                if let Ok(dev) = HWDevice::from_type_with(type_, device, options) {
                     e.insert(dev);
                 }
             }
