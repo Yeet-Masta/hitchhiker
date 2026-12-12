@@ -21,7 +21,35 @@ use hh_player::{MediaSource, PlayerEvent, SurfaceEvent, VideoBackend, TICK_INTER
 const DEFAULT_URL: &str =
     "https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/360/Big_Buck_Bunny_360_10s_1MB.mp4";
 
+/// Prints log lines to stderr when `HH_LOG` names a level (`info`, `debug`).
+struct StderrLog(log::LevelFilter);
+
+impl log::Log for StderrLog {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= self.0
+            && (metadata.target().starts_with("hh_player")
+                || metadata.target().starts_with("iced_wgpu"))
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            eprintln!("{} {}: {}", record.level(), record.target(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 fn main() -> iced::Result {
+    if let Some(level) = std::env::var("HH_LOG").ok().and_then(|l| l.parse().ok()) {
+        let logger = Box::leak(Box::new(StderrLog(level)));
+        if log::set_logger(logger).is_ok() {
+            log::set_max_level(level);
+        }
+    }
+    // The video on a layer beneath the window where the platform allows;
+    // `HH_LAYER=off` keeps it in the window.
+    hh_player::prefer_video_layer();
     iced::application(App::new, App::update, App::view)
         .title("hh-player: play_url")
         .subscription(App::subscription)

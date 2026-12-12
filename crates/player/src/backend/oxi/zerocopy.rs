@@ -71,6 +71,10 @@ pub(super) enum Interop {
     Cuda,
     Vaapi,
     D3d11,
+    /// Frames kept on the decoder's own device for the video layer
+    /// (`layer.rs`); the renderer has no part in them.
+    #[cfg(windows)]
+    Layer,
 }
 
 /// The memory of one plane's texture, as CUDA needs to see it.
@@ -107,6 +111,9 @@ enum Memory {
     /// decode thread to open the texture by.
     #[cfg(windows)]
     D3d11(Vec<ShareHandle>),
+    /// The textures belong to the video layer, which keeps them itself.
+    #[cfg(windows)]
+    Layer,
 }
 
 /// The decode thread's view of a set of textures: which slots are free and
@@ -137,6 +144,25 @@ impl Drop for Slot {
 }
 
 impl Pool {
+    /// The slots of a video layer's textures (see `layer.rs`).
+    #[cfg(windows)]
+    pub fn for_layer(width: u32, height: u32, wide: bool) -> Arc<Self> {
+        Arc::new(Pool {
+            id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
+            width,
+            height,
+            interop: Interop::Layer,
+            wide,
+            memory: Memory::Layer,
+            free: Mutex::new((0..SLOTS).collect()),
+        })
+    }
+
+    #[cfg(windows)]
+    pub fn slots(&self) -> usize {
+        SLOTS
+    }
+
     /// A slot to decode into, or `None` while all are in use or cooling.
     pub fn acquire(self: &Arc<Self>) -> Option<Slot> {
         let mut free = self.free.lock().ok()?;

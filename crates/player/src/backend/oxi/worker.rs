@@ -14,6 +14,8 @@ use gpu_video::{
 };
 
 use super::shared::{AudioChunk, ColorMatrix, Push, Shared, VideoFrame};
+#[cfg(windows)]
+use super::layer;
 use super::zerocopy;
 
 /// Sent by browsers; some CDNs refuse FFmpeg's default `Lavf/…` agent.
@@ -71,6 +73,7 @@ pub(super) fn spawn(
                 let mut delivered = false;
                 let result = Worker::run(
                     &input,
+                    &shared,
                     &shared,
                     &commands,
                     &status,
@@ -144,8 +147,14 @@ fn decode_where_drawn(options: &mut HashMap<String, String>, shared: &Shared) {
             }
             thread::sleep(Duration::from_millis(5));
         };
+        // With the video on a layer of its own (Windows), frames must be
+        // Direct3D 11 ones, whatever the card: CUDA frames cannot go there.
+        #[cfg(windows)]
+        let layer = super::layer::wanted();
+        #[cfg(not(windows))]
+        let layer = false;
         match vendor {
-            Some(vendor) if vendor != NVIDIA => {
+            Some(vendor) if vendor != NVIDIA || layer => {
                 log::info!(
                     "decoding with {OTHER_VENDOR_HWACCEL} on the card that draws (vendor {vendor:#06x})"
                 );
@@ -194,6 +203,7 @@ impl<'a> Worker<'a> {
     /// frame has been queued.
     fn run(
         input: &Input,
+        owner: &'a Arc<Shared>,
         shared: &'a Shared,
         commands: &'a Receiver<Command>,
         status: &Sender<Status>,
@@ -363,6 +373,11 @@ impl<'a> Worker<'a> {
         // The decoder's side of zero-copy display, once a pool exists.
         let zero_copy = hardware && zerocopy::enabled();
         let mut importer: Option<zerocopy::Importer> = None;
+        // The video layer's side, when that is in use (see `layer`).
+        #[cfg(windows)]
+        let mut layer_feed: Option<layer::Feeder> = None;
+        #[cfg(windows)]
+        let mut layer_failed = false;
         let mut audio_converter = AudioConverter::new(shared.sample_rate, shared.channels);
         let mut at_end = false;
         // When the last seek was asked for, until its frame is decoded.
@@ -445,7 +460,26 @@ impl<'a> Worker<'a> {
                         let source = frame.format();
                         let wide = source == PixelFormat::P010LE;
                         let direct = if zero_copy && (source == PixelFormat::NV12 || wide) {
-                            worker.queue_on_gpu(pts, &mut frame, &mut importer, wide)
+                            #[cfg(windows)]
+                            let layered = if layer_failed
+                                || shared.layer_failed.load(Ordering::Acquire)
+                                || !layer::wanted()
+                            {
+                                layer_feed = None;
+                                None
+                            } else {
+                                worker.queue_on_layer(
+                                    owner,
+                                    pts,
+                                    &mut frame,
+                                    &mut layer_feed,
+                                    &mut layer_failed,
+                                    wide,
+                                )
+                            };
+                            #[cfg(not(windows))]
+                            let layered = None;
+                            layered.or_else(|| worker.queue_on_gpu(pts, &mut frame, &mut importer, wide))
                         } else {
                             None
                         };
@@ -594,6 +628,79 @@ impl<'a> Worker<'a> {
         let (shared, commands, pending) = (self.shared, self.commands, &mut self.pending);
         let push = shared.push_video(frame, || Self::should_abort(shared, commands, pending));
         self.after_push(push)
+    }
+
+    /// Copies a Direct3D 11 frame into a texture of the video layer and
+    /// queues that. `None` when the layer cannot be used for this frame.
+    #[cfg(windows)]
+    fn queue_on_layer(
+        &mut self,
+        owner: &Arc<Shared>,
+        pts_us: i64,
+        frame: &mut gpu_video::VideoFrame,
+        feeder: &mut Option<layer::Feeder>,
+        failed: &mut bool,
+        wide: bool,
+    ) -> Option<Flow> {
+        let luma = frame.get_gpu_plane(0)?;
+        let gpu_video::HWTexture::D3D11 { resource } = luma.texture else {
+            return None;
+        };
+        let slice = luma.row_bytes as u32;
+        let (width, height) = (frame.width(), frame.height());
+        if feeder.as_ref().is_none_or(|f| !f.fits(width, height, wide)) {
+            *feeder = None;
+            let bt709 = !matches!(
+                frame
+                    .color_space()
+                    .unwrap_or(if height >= 720 { ColorSpace::Bt709 } else { ColorSpace::Bt601 }),
+                ColorSpace::Bt601
+            );
+            let full = matches!(frame.color_range(), Some(ColorRange::Full));
+            match layer::Feeder::new(owner, luma.device_context, width, height, wide, bt709, full) {
+                Ok(new) => {
+                    log::info!("showing {width}x{height} frames on a layer of their own");
+                    *feeder = Some(new);
+                }
+                Err(error) => {
+                    log::info!("the video layer is not possible: {error}");
+                    *failed = true;
+                    return None;
+                }
+            }
+        }
+        let layer = feeder.as_ref()?;
+        let pool = layer.pool.clone();
+        let slot = loop {
+            if let Some(slot) = pool.acquire() {
+                break slot;
+            }
+            if Self::should_abort(self.shared, self.commands, &mut self.pending) {
+                return Some(self.after_push(Push::Aborted));
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
+        if let Err(error) = layer.copy(slot.index, resource, slice) {
+            log::info!("the video layer failed: {error}");
+            *failed = true;
+            *feeder = None;
+            return None;
+        }
+        let frame = VideoFrame {
+            serial: self.serial,
+            id: NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed),
+            pts_us,
+            width,
+            height,
+            planes: Default::default(),
+            interleaved: true,
+            wide,
+            gpu: Some(slot),
+            matrix: color_matrix(frame.color_space(), frame.color_range(), height),
+        };
+        let (shared, commands, pending) = (self.shared, self.commands, &mut self.pending);
+        let push = shared.push_video(frame, || Self::should_abort(shared, commands, pending));
+        Some(self.after_push(push))
     }
 
     /// Copies a hardware frame straight into one of the renderer's textures

@@ -20,6 +20,8 @@
 //! No `gpu_video`, FFmpeg, cpal or wgpu type leaves this module.
 
 mod audio;
+#[cfg(windows)]
+mod layer;
 mod shared;
 mod stretch;
 mod surface;

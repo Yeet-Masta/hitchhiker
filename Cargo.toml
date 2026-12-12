@@ -28,6 +28,10 @@ hh-player = { path = "crates/player", default-features = false }
 # floods the log with "Error Other when presenting surface". See
 # `pending_acquire` in vendor/wgpu-hal/src/vulkan/mod.rs.
 wgpu-hal = { path = "vendor/wgpu-hal" }
+# iced_wgpu 0.14.0 with one addition: on Windows the window can be drawn
+# into a DirectComposition visual (see vendor/iced_wgpu/src/window/
+# composition.rs), so the video can be a layer of its own beneath the UI.
+iced_wgpu = { path = "vendor/iced_wgpu" }
 
 # `cargo build --release` is the build to use and to ship: about 30 MB. The
 # default (debug) build carries full debug information for some 500 crates

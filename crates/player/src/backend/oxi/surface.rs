@@ -71,7 +71,8 @@ impl shader::Program<SurfaceEvent> for Surface {
         // display (60 fps video, 165 Hz panel) for nothing.
         match event {
             Event::Window(window::Event::RedrawRequested(now))
-                if !self.shared.paused.load(Ordering::Relaxed) =>
+                if !self.shared.paused.load(Ordering::Relaxed)
+                    && !self.shared.layer_active.load(Ordering::Relaxed) =>
             {
                 // Not capped at the poll interval: for 60 fps video that
                 // cut every 16.7 ms wait in two, and the first redraw had
@@ -93,8 +94,12 @@ impl shader::Program<SurfaceEvent> for Surface {
         _cursor: mouse::Cursor,
         _bounds: Rectangle,
     ) -> Self::Primitive {
+        // On a layer of its own the picture is not drawn here: the window
+        // leaves a hole for the layer beneath to show through.
+        let layered = self.shared.layer_active.load(Ordering::Relaxed);
         FramePrimitive {
-            frame: self.shared.present(),
+            frame: if layered { None } else { self.shared.present() },
+            hole: layered.then(|| *self.shared.layer_size.lock().unwrap_or_else(|e| e.into_inner())),
             shared: self.shared.clone(),
         }
     }
@@ -103,6 +108,9 @@ impl shader::Program<SurfaceEvent> for Surface {
 pub(super) struct FramePrimitive {
     shared: Arc<Shared>,
     frame: Option<Arc<VideoFrame>>,
+    /// Set while the video is on a layer (`layer.rs`): the picture's size,
+    /// whose place is cleared to transparent instead of drawn.
+    hole: Option<(u32, u32)>,
 }
 
 impl std::fmt::Debug for FramePrimitive {
@@ -123,8 +131,24 @@ impl shader::Primitive for FramePrimitive {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         bounds: &Rectangle,
-        _viewport: &Viewport,
+        viewport: &Viewport,
     ) {
+        // Where the layer goes, if there is one; a fresh time says the widget
+        // is on screen.
+        let scale = viewport.scale_factor();
+        *self.shared.placement.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+            [
+                bounds.x * scale,
+                bounds.y * scale,
+                bounds.width * scale,
+                bounds.height * scale,
+            ],
+            std::time::Instant::now(),
+        ));
+        if let Some(size) = self.hole {
+            pipeline.prepare_hole(device, queue, self.shared.id, size, bounds, scale);
+            return;
+        }
         // The decode thread may be waiting for textures it can decode into.
         pipeline.provide_shared_textures(device, &self.shared);
         let Some(frame) = &self.frame else {
@@ -143,6 +167,14 @@ impl shader::Primitive for FramePrimitive {
 
     fn draw(&self, pipeline: &Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
         let surface = self.shared.id;
+        if self.hole.is_some() {
+            if let Some((_, bind_group)) = pipeline.holes.get(&surface) {
+                render_pass.set_pipeline(&pipeline.hole_pipeline);
+                render_pass.set_bind_group(0, bind_group, &[]);
+                render_pass.draw(0..6, 0..1);
+            }
+            return true;
+        }
         let shared = pipeline
             .shared_targets
             .get(&surface)
@@ -188,6 +220,14 @@ pub(super) struct Pipeline {
     linear_target: bool,
     targets: HashMap<u64, Target>,
     shared_targets: HashMap<u64, SharedTarget>,
+    /// Writes transparent black where the picture would go, for a video on
+    /// a layer beneath the window (`layer.rs`). No blending: it replaces
+    /// whatever is drawn below, so the layer shows through.
+    hole_pipeline: wgpu::RenderPipeline,
+    /// Per surface, the uniforms and bind group of its hole.
+    holes: HashMap<u64, (wgpu::Buffer, wgpu::BindGroup)>,
+    /// Bound in place of planes for drawing a hole, which samples nothing.
+    blank: wgpu::TextureView,
     /// Frames drawn from a shared texture, each with the number of the
     /// prepare that last drew it. Holding a frame keeps its texture slot
     /// from going back to the decoder until the GPU is done sampling it:
@@ -209,7 +249,14 @@ const UNIFORM_BYTES: usize = 4 * 4 * 4;
 
 impl shader::Pipeline for Pipeline {
     fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        if let Some(vendor) = vendor_of(device) {
+        // On Direct3D 12 (the window drawn into a visual, Windows) wgpu's
+        // device does not say; our iced_wgpu notes it from the adapter.
+        #[cfg(windows)]
+        let vendor = vendor_of(device)
+            .or_else(|| iced_wgpu::window::composition::ADAPTER_VENDOR.get().copied());
+        #[cfg(not(windows))]
+        let vendor = vendor_of(device);
+        if let Some(vendor) = vendor {
             let _ = RENDER_VENDOR.set(vendor);
         }
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -257,7 +304,7 @@ impl shader::Pipeline for Pipeline {
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let make_pipeline = |entry_point: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("hh-player yuv pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
@@ -271,7 +318,7 @@ impl shader::Pipeline for Pipeline {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: Some("fs_main"),
+                entry_point: Some(entry_point),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
@@ -282,6 +329,24 @@ impl shader::Pipeline for Pipeline {
             multiview: None,
             cache: None,
         });
+        let pipeline = make_pipeline("fs_main");
+        let hole_pipeline = make_pipeline("fs_hole");
+        let blank = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("hh-player blank plane"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("hh-player yuv sampler"),
@@ -300,6 +365,9 @@ impl shader::Pipeline for Pipeline {
             linear_target: format.is_srgb(),
             targets: HashMap::new(),
             shared_targets: HashMap::new(),
+            hole_pipeline,
+            holes: HashMap::new(),
+            blank,
             held: VecDeque::new(),
             prepared: 0,
             finished: Arc::new(AtomicU64::new(0)),
@@ -373,6 +441,81 @@ impl Pipeline {
         }
 
         queue.write_buffer(&target.uniforms, 0, &uniforms);
+    }
+
+    /// Readies the hole for a `size` picture on a layer, letterboxed inside
+    /// `bounds` as the layer places it.
+    fn prepare_hole(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface: u64,
+        (width, height): (u32, u32),
+        bounds: &Rectangle,
+        scale: f32,
+    ) {
+        let picture = width as f32 / height.max(1) as f32;
+        let area = bounds.width / bounds.height.max(1.0);
+        let (sx, sy) = if picture > area {
+            (1.0, area / picture)
+        } else {
+            (picture / area, 1.0)
+        };
+        // A physical pixel short on every side: the layer's edge is rounded
+        // to whole pixels, and a sliver of hole past it would show whatever
+        // is behind the window.
+        let inset = |fraction: f32, extent: f32| {
+            let pixels = (extent * scale * fraction).max(1.0);
+            (fraction * (pixels - 2.0).max(0.0) / pixels).max(0.0)
+        };
+        let values: [f32; 16] = [
+            inset(sx, bounds.width),
+            inset(sy, bounds.height),
+            0.0,
+            0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        let mut bytes = [0u8; UNIFORM_BYTES];
+        for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+            *chunk = value.to_ne_bytes();
+        }
+        let (layout, sampler, blank) = (&self.layout, &self.sampler, &self.blank);
+        let (uniforms, _) = self.holes.entry(surface).or_insert_with(|| {
+            let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("hh-player hole uniforms"),
+                size: UNIFORM_BYTES as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("hh-player hole bind group"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(blank),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(blank),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(blank),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: uniforms.as_entire_binding(),
+                    },
+                ],
+            });
+            (uniforms, bind_group)
+        });
+        queue.write_buffer(uniforms, 0, &bytes);
     }
 
     /// The shader's uniform block for drawing `frame` into `bounds`.

@@ -179,10 +179,12 @@ package subject to the GPL's terms for redistribution (offering the
 corresponding source among them); an LGPL build of FFmpeg avoids that if you
 plan to hand the package to others.
 
-The log should say `showing WxH frames without copying them through system
-memory` a moment after a video starts: NVIDIA cards share frames through
-CUDA, others (Intel, AMD) through Direct3D 11 textures. If it says the
-renderer is not running on Vulkan, run with `set WGPU_BACKEND=vulkan`.
+The log should say `showing WxH frames on a layer of their own` a moment
+after a video starts: the picture is then handed to the system compositor
+and the window is not redrawn for every frame (see `crates/player/README.md`,
+"The video layer"). With `set HH_LAYER=off` it says `showing WxH frames
+without copying them through system memory` instead: NVIDIA cards share
+frames through CUDA, others (Intel, AMD) through Direct3D 11 textures.
 
 ### Optional: the GStreamer backend
 
@@ -228,6 +230,7 @@ where videos come from; `player` has no idea what YouTube is.
 | ash | 0.38, the version wgpu 27 uses (handles pass between the two) |
 | innertube-rs | git `8c212db` (0.12.0) |
 | wgpu-hal | 27.0.4 with one patch, in `vendor/wgpu-hal` (see `Cargo.toml`) |
+| iced_wgpu | 0.14.0 with one addition, in `vendor/iced_wgpu`: the window as a DirectComposition visual |
 
 ## Checks
 
@@ -263,9 +266,13 @@ cargo run -p hh-player --example play_url       # player only
   yet been run on real Intel or AMD hardware; any failure falls back to
   copying. Other GPUs decode in hardware but copy each frame through system
   memory. HDR streams are not offered.
-- **Renderer.** On Windows the interface draws with Vulkan when its loader is
-  installed: also probing Direct3D 12 and OpenGL costs about 0.4 s at start.
-  `WGPU_BACKEND=dx12` (or `gl`, or a list) overrides that.
+- **Renderer.** On Windows the interface draws with Direct3D 12 into a
+  DirectComposition visual, so the video can be a layer of its own beneath
+  it: playing a 1080p60 video keeps the graphics card's 3D engine about 7%
+  busy instead of 17% (83% drawing on an NVIDIA laptop card). Where that
+  cannot be set up, or with `HH_LAYER=off`, it draws with Vulkan when its
+  loader is installed (also probing Direct3D 12 and OpenGL costs about 0.4 s
+  at start); `WGPU_BACKEND=dx12` (or `gl`, or a list) overrides that.
 - **Accounts.** Whether you subscribe to a channel is known on watch pages
   only; elsewhere the button starts as "Subscribe". Saving to playlists is
   not there.

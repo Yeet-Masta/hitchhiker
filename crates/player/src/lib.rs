@@ -305,6 +305,39 @@ impl dyn VideoBackend {
     }
 }
 
+/// Environment variable that keeps the video in the window (`off`, `0`,
+/// `no`) rather than on a layer of its own (see [`prefer_video_layer`]).
+pub const LAYER_ENV: &str = "HH_LAYER";
+
+/// Whether [`LAYER_ENV`] turned the video layer off.
+pub fn layer_disabled() -> bool {
+    matches!(
+        std::env::var(LAYER_ENV)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "off" | "0" | "no" | "false"
+    )
+}
+
+/// Asks for the video to be shown on a layer of its own, beneath the
+/// window's UI, where the platform allows (Windows, with the `oxivideo`
+/// backend). Drawn in the window instead, every video frame redraws and
+/// presents the whole window; on the layer it costs a copy, and the window
+/// is drawn only when it changes.
+///
+/// Call it before the window opens and before any other thread runs: it
+/// sets the environment variable our iced_wgpu reads to draw the window into
+/// a DirectComposition visual. Anything that fails later falls back to
+/// drawing the video in the window.
+pub fn prefer_video_layer() {
+    if cfg!(all(windows, feature = "oxivideo")) && !layer_disabled() {
+        // SAFETY: the caller runs this before other threads exist.
+        unsafe { std::env::set_var("HH_COMPOSITION", "1") };
+    }
+}
+
 /// Environment variable naming the backend to use when several are built
 /// in: `oxivideo` or `gstreamer`.
 pub const BACKEND_ENV: &str = "HH_PLAYER";

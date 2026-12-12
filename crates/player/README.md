@@ -141,6 +141,46 @@ playback. `HH_ZEROCOPY=off` disables it. A slot returns to the pool when its
 frame is dropped and rests for a few frames before reuse, because the GPU may
 still be drawing from it.
 
+### The video layer (Windows)
+
+Drawn in the window, every video frame redraws and presents the whole
+window: 60 times a second for 60 fps video. Most of the graphics card's work
+while a video plays was that, not decoding. So on Windows the picture goes to
+the system compositor as a layer of its own, as browsers do
+(`oxi/layer.rs`), and the window is drawn only when something in it changes.
+
+1. Before the window opens, `prefer_video_layer` sets `HH_COMPOSITION=1`.
+   Our copy of iced_wgpu (`vendor/iced_wgpu`, `window/composition.rs`) then
+   draws the window with Direct3D 12 into a DirectComposition visual with
+   premultiplied alpha, rather than into an opaque swap chain on the window.
+   Beneath that visual sits an empty one for the video.
+2. The decode thread copies each Direct3D 11 frame into a texture of its own,
+   on the decoder's device; no Vulkan, no renderer involved.
+3. A layer thread picks the frame due (`Shared::present`), puts it in a swap
+   chain of the picture's own size and presents it. NV12 swap chains take the
+   frame by plain copy and can become a hardware overlay; where the driver
+   offers none (it did not on the test laptop) and for 10-bit frames, a small
+   pixel shader (`oxi/layer.hlsl`) converts to BGRA. The video processor did
+   the same job at 16 to 19% of the Intel video engine at 1080p60, more than
+   drawing the whole window cost.
+4. The compositor scales and places the swap chain where the widget is,
+   letterboxed. The widget draws a transparent hole there instead of the
+   picture, so controls, captions and notices stay on top. It no longer asks
+   for a redraw per frame.
+5. When the widget has not been drawn for 1.5 s (another page, scrolled
+   away, the window minimised) the layer leaves the screen until it is.
+
+With NVIDIA cards the decoder then uses Direct3D 11 too, since CUDA frames
+cannot go to the layer. Measured with 1080p60 VP9 on a laptop (Intel Arc
+drawing, Task Manager's 3D figure for the process): the example player went
+from 12.3% to 7.0%, the app from 17.4% to 7.4%, the app drawing on the NVIDIA
+card from 82.6% to 7.5%, and fullscreen to about 1%.
+
+Anything that fails falls back: no visual, and the window is drawn with
+Vulkan as before; no layer for a stream, and the picture is drawn in the
+window (on Direct3D 12, by copying, as Vulkan's zero-copy import is not
+there). `HH_LAYER=off` turns the layer off.
+
 ### What the fork changes
 
 Against upstream `e45ca79`, on branch `player`:

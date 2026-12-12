@@ -76,6 +76,11 @@ fn main() -> iced::Result {
     attach_console();
     // Before any thread starts: this sets an environment variable.
     early::prefer_vulkan();
+    // Also before any thread: the video on a layer of its own beneath the
+    // window (Windows, Direct3D 12), so playing it does not redraw the whole
+    // window for every frame. Vulkan, as above, stays the fallback should
+    // that not come up; `HH_LAYER=off` turns it off.
+    hh_player::prefer_video_layer();
     logger::init();
 
     let options = match options::Options::from_args(std::env::args().skip(1)) {

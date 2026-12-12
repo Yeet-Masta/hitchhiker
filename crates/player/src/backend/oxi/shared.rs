@@ -197,6 +197,17 @@ pub(super) struct Shared {
 
     /// Where the renderer and the decode thread arrange zero-copy display.
     gpu: Mutex<super::zerocopy::Link>,
+    /// Set while the video is on a layer of its own (`layer.rs`): the
+    /// window then neither draws the picture nor redraws for each frame.
+    pub layer_active: AtomicBool,
+    /// Set by the layer when it gave up; frames then go back to the window.
+    pub layer_failed: AtomicBool,
+    /// Size of the frames on the layer, for the hole the window leaves.
+    pub layer_size: Mutex<(u32, u32)>,
+    /// Where the video widget is in the window, in physical pixels (x, y,
+    /// width, height), and when it was last drawn there; the layer follows
+    /// it, and leaves the screen when the widget is no longer drawn.
+    pub placement: Mutex<Option<([f32; 4], Instant)>>,
     /// Frames that reached the screen, and frames dropped for being late.
     pub frames_shown: AtomicU64,
     pub frames_skipped: AtomicU64,
@@ -245,6 +256,10 @@ impl Shared {
             video_buffered_us: Arc::new(AtomicI64::new(i64::MAX)),
             audio_buffered_us: Arc::new(AtomicI64::new(i64::MAX)),
             gpu: Mutex::default(),
+            layer_active: AtomicBool::new(false),
+            layer_failed: AtomicBool::new(false),
+            layer_size: Mutex::new((0, 0)),
+            placement: Mutex::new(None),
             frames_shown: AtomicU64::new(0),
             frames_skipped: AtomicU64::new(0),
             video: Mutex::default(),
