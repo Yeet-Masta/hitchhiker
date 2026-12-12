@@ -239,12 +239,6 @@ pub trait VideoBackend {
     /// Plays at `speed` times normal, at the same pitch. Backends that
     /// cannot change speed ignore this.
     fn set_speed(&mut self, _speed: f64) {}
-
-    /// Shows at most `fps` frames a second (`None`: every frame), dropping
-    /// the rest before they are copied or drawn. For battery: 60 fps video
-    /// then costs about half the copying and drawing. Applies at once and
-    /// to everything loaded later. Backends that cannot ignore it.
-    fn set_max_fps(&mut self, _fps: Option<u32>) {}
     fn speed(&self) -> f64 {
         1.0
     }

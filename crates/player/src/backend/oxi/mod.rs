@@ -59,7 +59,6 @@ pub struct OxiVideoBackend {
     volume: f64,
     muted: bool,
     speed: f64,
-    max_fps: Option<u32>,
 }
 
 /// Everything belonging to one loaded source.
@@ -96,7 +95,6 @@ impl OxiVideoBackend {
             volume: 1.0,
             muted: false,
             speed: 1.0,
-            max_fps: None,
         }
     }
 
@@ -190,7 +188,6 @@ impl VideoBackend for OxiVideoBackend {
             self.effective_volume(),
         ));
         shared.clock().set_rate(self.speed);
-        shared.set_max_fps(self.max_fps);
         let audio = device.and_then(|device| {
             device
                 .start(shared.clone())
@@ -349,13 +346,6 @@ impl VideoBackend for OxiVideoBackend {
 
     fn speed(&self) -> f64 {
         self.speed
-    }
-
-    fn set_max_fps(&mut self, fps: Option<u32>) {
-        self.max_fps = fps;
-        if let Some(session) = &self.session {
-            session.shared.set_max_fps(fps);
-        }
     }
 
     fn position(&self) -> Duration {

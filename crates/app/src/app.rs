@@ -200,8 +200,6 @@ pub enum Message {
     /// Open or close one of the player's pop-up menus.
     ToggleMenu(PlayerMenu),
     SelectQuality(usize),
-    /// Turns the 30 frames a second limit on or off (the quality menu).
-    ToggleMax30Fps,
     /// A subtitle language code, or `None` for "Off".
     SelectCaptions(Option<String>),
     CaptionTracksLoaded(String, Result<Vec<CaptionTrack>, ApiError>),
@@ -518,7 +516,6 @@ impl App {
         if let Some(volume) = settings.volume {
             player.set_volume(volume);
         }
-        player.set_max_fps(settings.max_30fps.then_some(30));
         log::info!("video backend: {}", player.name());
 
         hh_ui::theme::set_dark(options.dark.unwrap_or(settings.dark));
@@ -1798,13 +1795,6 @@ impl App {
                     self.watch_state.failed_streams.clear();
                     self.play_stream(index);
                 }
-                Task::none()
-            }
-            Message::ToggleMax30Fps => {
-                self.watch_state.menu = None;
-                self.settings.max_30fps = !self.settings.max_30fps;
-                self.player.set_max_fps(self.settings.max_30fps.then_some(30));
-                self.settings.save();
                 Task::none()
             }
             Message::SelectCaptions(language) => {

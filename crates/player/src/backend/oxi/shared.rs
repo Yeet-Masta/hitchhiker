@@ -177,8 +177,6 @@ pub(super) struct Shared {
     pub serial: AtomicU64,
     pub paused: AtomicBool,
     volume: AtomicU32,
-    /// Most frames a second the decoder hands on; 0 for all of them.
-    max_fps: AtomicU32,
 
     /// Output device format; audio is converted to this by the workers.
     pub sample_rate: u32,
@@ -236,7 +234,6 @@ impl Shared {
             serial: AtomicU64::new(0),
             paused: AtomicBool::new(false),
             volume: AtomicU32::new(volume.to_bits()),
-            max_fps: AtomicU32::new(0),
             sample_rate,
             channels,
             has_video: AtomicBool::new(false),
@@ -281,18 +278,6 @@ impl Shared {
 
     pub fn set_volume(&self, volume: f32) {
         self.volume.store(volume.to_bits(), Ordering::Relaxed);
-    }
-
-    pub fn set_max_fps(&self, fps: Option<u32>) {
-        self.max_fps.store(fps.unwrap_or(0), Ordering::Relaxed);
-    }
-
-    /// Shortest gap between frames passed on, in microseconds; 0: no limit.
-    pub fn min_frame_gap_us(&self) -> i64 {
-        match self.max_fps.load(Ordering::Relaxed) {
-            0 => 0,
-            fps => 1_000_000 / i64::from(fps),
-        }
     }
 
     pub fn gpu(&self) -> MutexGuard<'_, super::zerocopy::Link> {

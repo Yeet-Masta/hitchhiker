@@ -182,8 +182,6 @@ struct Worker<'a> {
     audio: bool,
     last_video_pts: i64,
     next_audio_pts: i64,
-    /// Timestamp of the last video frame passed on, for the frame rate cap.
-    last_kept_pts: i64,
 }
 
 enum Flow {
@@ -352,7 +350,6 @@ impl<'a> Worker<'a> {
             audio,
             last_video_pts: 0,
             next_audio_pts: 0,
-            last_kept_pts: i64::MIN,
         };
         // A seek may have been requested while the input was still opening.
         worker.publish_serial();
@@ -417,7 +414,6 @@ impl<'a> Worker<'a> {
                         worker.skip_until_us = position_us - SEEK_TOLERANCE_US;
                         worker.last_video_pts = position_us;
                         worker.next_audio_pts = position_us;
-                        worker.last_kept_pts = i64::MIN;
                         at_end = false;
                     }
                     // An input that cannot seek keeps playing from where it
@@ -443,7 +439,7 @@ impl<'a> Worker<'a> {
                     // Frames between the keyframe a seek lands on and its
                     // target are decoded but not shown: the picture from
                     // before the seek stays up, held, until the target's.
-                    if pts < worker.skip_until_us || worker.over_frame_cap(pts) {
+                    if pts < worker.skip_until_us {
                         Flow::Continue
                     } else {
                         let source = frame.format();
@@ -514,23 +510,6 @@ impl<'a> Worker<'a> {
                 return Ok(());
             }
         }
-    }
-
-    /// Whether the frame at `pts` comes too soon after the last one passed
-    /// on, with a frame rate cap set. Dropped here, before it is copied,
-    /// uploaded or drawn. An eighth of a frame's slack keeps 59.94 fps
-    /// timestamps from dropping every frame of a 30 fps cap's pair.
-    fn over_frame_cap(&mut self, pts: i64) -> bool {
-        let gap = self.shared.min_frame_gap_us();
-        if gap > 0
-            && self.last_kept_pts != i64::MIN
-            && pts > self.last_kept_pts
-            && pts - self.last_kept_pts < gap - gap / 8
-        {
-            return true;
-        }
-        self.last_kept_pts = pts;
-        false
     }
 
     fn publish_serial(&self) {
