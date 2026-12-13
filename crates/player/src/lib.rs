@@ -306,33 +306,47 @@ impl dyn VideoBackend {
 }
 
 /// Environment variable that keeps the video in the window (`off`, `0`,
-/// `no`) rather than on a layer of its own (see [`prefer_video_layer`]).
+/// `no`) rather than on a layer of its own (see [`prefer_video_layer`]); on
+/// Linux, where the layer is not on by default yet, `on` (`1`, `yes`) asks
+/// for it.
 pub const LAYER_ENV: &str = "HH_LAYER";
+
+/// [`LAYER_ENV`]'s value, trimmed and lowercased.
+fn layer_env() -> String {
+    std::env::var(LAYER_ENV)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
 
 /// Whether [`LAYER_ENV`] turned the video layer off.
 pub fn layer_disabled() -> bool {
-    matches!(
-        std::env::var(LAYER_ENV)
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "off" | "0" | "no" | "false"
-    )
+    matches!(layer_env().as_str(), "off" | "0" | "no" | "false")
+}
+
+/// Whether [`LAYER_ENV`] asked for the video layer outright.
+fn layer_requested() -> bool {
+    matches!(layer_env().as_str(), "on" | "1" | "yes" | "true")
 }
 
 /// Asks for the video to be shown on a layer of its own, beneath the
-/// window's UI, where the platform allows (Windows, with the `oxivideo`
-/// backend). Drawn in the window instead, every video frame redraws and
+/// window's UI, where the platform allows: Windows, and Wayland when
+/// [`LAYER_ENV`] is `on` (not yet run on a real Wayland session), with the
+/// `oxivideo` backend. Drawn in the window instead, every video frame redraws and
 /// presents the whole window; on the layer it costs a copy, and the window
 /// is drawn only when it changes.
 ///
 /// Call it before the window opens and before any other thread runs: it
 /// sets the environment variable our iced_wgpu reads to draw the window into
-/// a DirectComposition visual. Anything that fails later falls back to
+/// a DirectComposition visual (on Wayland: with premultiplied alpha). Anything that fails later falls back to
 /// drawing the video in the window.
 pub fn prefer_video_layer() {
-    if cfg!(all(windows, feature = "oxivideo")) && !layer_disabled() {
+    let wanted = if cfg!(windows) {
+        !layer_disabled()
+    } else {
+        layer_requested()
+    };
+    if cfg!(all(any(windows, target_os = "linux"), feature = "oxivideo")) && wanted {
         // SAFETY: the caller runs this before other threads exist.
         unsafe { std::env::set_var("HH_COMPOSITION", "1") };
     }

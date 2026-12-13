@@ -2190,6 +2190,9 @@ dependencies = [
  "log",
  "thiserror 2.0.21",
  "url",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "windows 0.62.2",
 ]
 

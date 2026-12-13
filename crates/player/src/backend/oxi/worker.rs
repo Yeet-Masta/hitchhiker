@@ -13,9 +13,11 @@ use gpu_video::{
     PixelFormat, StreamType, VideoConverter, VideoFrameInterface,
 };
 
-use super::shared::{AudioChunk, ColorMatrix, Push, Shared, VideoFrame};
 #[cfg(windows)]
 use super::layer;
+#[cfg(target_os = "linux")]
+use super::layer_wayland as layer;
+use super::shared::{AudioChunk, ColorMatrix, Push, Shared, VideoFrame};
 use super::zerocopy;
 
 /// Sent by browsers; some CDNs refuse FFmpeg's default `Lavf/…` agent.
@@ -159,10 +161,15 @@ fn decode_where_drawn(options: &mut HashMap<String, String>, shared: &Shared) {
                     "decoding with {OTHER_VENDOR_HWACCEL} on the card that draws (vendor {vendor:#06x})"
                 );
                 options.insert("hwaccel".to_owned(), OTHER_VENDOR_HWACCEL.to_owned());
-                options.insert("hwaccel_options".to_owned(), format!("vendor_id={vendor:#06x}"));
+                options.insert(
+                    "hwaccel_options".to_owned(),
+                    format!("vendor_id={vendor:#06x}"),
+                );
             }
             Some(_) => {}
-            None => log::debug!("the card that draws is not known yet; decoding where FFmpeg prefers"),
+            None => {
+                log::debug!("the card that draws is not known yet; decoding where FFmpeg prefers")
+            }
         }
     }
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -374,9 +381,9 @@ impl<'a> Worker<'a> {
         let zero_copy = hardware && zerocopy::enabled();
         let mut importer: Option<zerocopy::Importer> = None;
         // The video layer's side, when that is in use (see `layer`).
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let mut layer_feed: Option<layer::Feeder> = None;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let mut layer_failed = false;
         let mut audio_converter = AudioConverter::new(shared.sample_rate, shared.channels);
         let mut at_end = false;
@@ -419,8 +426,12 @@ impl<'a> Worker<'a> {
                     "seek to {:.1} s ({} in memory up to {:.1} s)",
                     position_us as f64 / 1e6,
                     if input.video { "video" } else { "audio" },
-                    (if input.video { &shared.video_buffered_us } else { &shared.audio_buffered_us })
-                        .load(Ordering::Relaxed) as f64
+                    (if input.video {
+                        &shared.video_buffered_us
+                    } else {
+                        &shared.audio_buffered_us
+                    })
+                    .load(Ordering::Relaxed) as f64
                         / 1e6
                 );
                 match decoder.seek(position_us) {
@@ -460,7 +471,7 @@ impl<'a> Worker<'a> {
                         let source = frame.format();
                         let wide = source == PixelFormat::P010LE;
                         let direct = if zero_copy && (source == PixelFormat::NV12 || wide) {
-                            #[cfg(windows)]
+                            #[cfg(any(windows, target_os = "linux"))]
                             let layered = if layer_failed
                                 || shared.layer_failed.load(Ordering::Acquire)
                                 || !layer::wanted()
@@ -477,9 +488,11 @@ impl<'a> Worker<'a> {
                                     wide,
                                 )
                             };
-                            #[cfg(not(windows))]
+                            #[cfg(not(any(windows, target_os = "linux")))]
                             let layered = None;
-                            layered.or_else(|| worker.queue_on_gpu(pts, &mut frame, &mut importer, wide))
+                            layered.or_else(|| {
+                                worker.queue_on_gpu(pts, &mut frame, &mut importer, wide)
+                            })
                         } else {
                             None
                         };
@@ -630,9 +643,10 @@ impl<'a> Worker<'a> {
         self.after_push(push)
     }
 
-    /// Copies a Direct3D 11 frame into a texture of the video layer and
-    /// queues that. `None` when the layer cannot be used for this frame.
-    #[cfg(windows)]
+    /// Copies a Direct3D 11 (Windows) or VA-API (Linux) frame into a
+    /// texture of the video layer and queues that. `None` when the layer
+    /// cannot be used for this frame.
+    #[cfg(any(windows, target_os = "linux"))]
     fn queue_on_layer(
         &mut self,
         owner: &Arc<Shared>,
@@ -643,21 +657,41 @@ impl<'a> Worker<'a> {
         wide: bool,
     ) -> Option<Flow> {
         let luma = frame.get_gpu_plane(0)?;
-        let gpu_video::HWTexture::D3D11 { resource } = luma.texture else {
+        #[cfg(windows)]
+        let gpu_video::HWTexture::D3D11 { resource } = luma.texture
+        else {
             return None;
         };
+        #[cfg(windows)]
         let slice = luma.row_bytes as u32;
+        #[cfg(target_os = "linux")]
+        let gpu_video::HWTexture::VAAPI { resource } = luma.texture
+        else {
+            return None;
+        };
         let (width, height) = (frame.width(), frame.height());
         if feeder.as_ref().is_none_or(|f| !f.fits(width, height, wide)) {
             *feeder = None;
             let bt709 = !matches!(
-                frame
-                    .color_space()
-                    .unwrap_or(if height >= 720 { ColorSpace::Bt709 } else { ColorSpace::Bt601 }),
+                frame.color_space().unwrap_or(if height >= 720 {
+                    ColorSpace::Bt709
+                } else {
+                    ColorSpace::Bt601
+                }),
                 ColorSpace::Bt601
             );
             let full = matches!(frame.color_range(), Some(ColorRange::Full));
-            match layer::Feeder::new(owner, luma.device_context, width, height, wide, bt709, full) {
+            #[cfg(windows)]
+            let made =
+                layer::Feeder::new(owner, luma.device_context, width, height, wide, bt709, full);
+            // The compositor converts to RGB itself, from the buffer's
+            // format alone.
+            #[cfg(target_os = "linux")]
+            let made = {
+                let _ = (bt709, full);
+                layer::Feeder::new(owner, luma.device_context, width, height, wide)
+            };
+            match made {
                 Ok(new) => {
                     log::info!("showing {width}x{height} frames on a layer of their own");
                     *feeder = Some(new);
@@ -669,7 +703,7 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        let layer = feeder.as_ref()?;
+        let layer = feeder.as_mut()?;
         let pool = layer.pool.clone();
         let slot = loop {
             if let Some(slot) = pool.acquire() {
@@ -680,7 +714,11 @@ impl<'a> Worker<'a> {
             }
             thread::sleep(Duration::from_millis(2));
         };
-        if let Err(error) = layer.copy(slot.index, resource, slice) {
+        #[cfg(windows)]
+        let copied = layer.copy(slot.index, resource, slice);
+        #[cfg(target_os = "linux")]
+        let copied = layer.copy(slot.index, resource);
+        if let Err(error) = copied {
             log::info!("the video layer failed: {error}");
             *failed = true;
             *feeder = None;
@@ -717,8 +755,12 @@ impl<'a> Worker<'a> {
         let (luma, chroma) = (frame.get_gpu_plane(0)?, frame.get_gpu_plane(1)?);
         let source = match (luma.texture, chroma.texture) {
             (
-                gpu_video::HWTexture::CUDA { resource: luma_address },
-                gpu_video::HWTexture::CUDA { resource: chroma_address },
+                gpu_video::HWTexture::CUDA {
+                    resource: luma_address,
+                },
+                gpu_video::HWTexture::CUDA {
+                    resource: chroma_address,
+                },
             ) => zerocopy::Source::Cuda([
                 zerocopy::CudaPlane {
                     address: luma_address as u64,

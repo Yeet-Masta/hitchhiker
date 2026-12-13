@@ -64,6 +64,16 @@ impl fmt::Debug for VideoFrame {
     }
 }
 
+/// Where the video widget was last drawn (see `Shared::placement`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Placement {
+    /// x, y, width, height in physical pixels, from the window's top left.
+    pub rect: [f32; 4],
+    /// Physical pixels per logical one.
+    pub scale: f32,
+    pub at: Instant,
+}
+
 /// Interleaved `f32` samples in the output device's layout.
 pub(super) struct AudioChunk {
     pub serial: u64,
@@ -207,7 +217,7 @@ pub(super) struct Shared {
     /// Where the video widget is in the window, in physical pixels (x, y,
     /// width, height), and when it was last drawn there; the layer follows
     /// it, and leaves the screen when the widget is no longer drawn.
-    pub placement: Mutex<Option<([f32; 4], Instant)>>,
+    pub placement: Mutex<Option<Placement>>,
     /// Frames that reached the screen, and frames dropped for being late.
     pub frames_shown: AtomicU64,
     pub frames_skipped: AtomicU64,
@@ -577,7 +587,14 @@ impl Shared {
 
     /// `fill_audio` at a speed other than 1: the queued sound goes through
     /// the time-stretcher, so it plays faster or slower at the same pitch.
-    fn fill_stretched(&self, out: &mut [f32], delay: Duration, serial: u64, volume: f32, rate: f64) {
+    fn fill_stretched(
+        &self,
+        out: &mut [f32],
+        delay: Duration,
+        serial: u64,
+        volume: f32,
+        rate: f64,
+    ) {
         let channels = self.channels.max(1) as usize;
         let mut slot = lock(&self.stretch);
         let (at, stretch) =

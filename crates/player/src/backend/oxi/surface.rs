@@ -9,7 +9,7 @@ use iced::wgpu;
 use iced::widget::shader::{self, Action, Viewport};
 use iced::{mouse, window, Event, Rectangle};
 
-use super::shared::{Shared, VideoFrame};
+use super::shared::{Placement, Shared, VideoFrame};
 use super::zerocopy;
 use crate::SurfaceEvent;
 
@@ -99,7 +99,13 @@ impl shader::Program<SurfaceEvent> for Surface {
         let layered = self.shared.layer_active.load(Ordering::Relaxed);
         FramePrimitive {
             frame: if layered { None } else { self.shared.present() },
-            hole: layered.then(|| *self.shared.layer_size.lock().unwrap_or_else(|e| e.into_inner())),
+            hole: layered.then(|| {
+                *self
+                    .shared
+                    .layer_size
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            }),
             shared: self.shared.clone(),
         }
     }
@@ -136,15 +142,20 @@ impl shader::Primitive for FramePrimitive {
         // Where the layer goes, if there is one; a fresh time says the widget
         // is on screen.
         let scale = viewport.scale_factor();
-        *self.shared.placement.lock().unwrap_or_else(|e| e.into_inner()) = Some((
-            [
+        *self
+            .shared
+            .placement
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Placement {
+            rect: [
                 bounds.x * scale,
                 bounds.y * scale,
                 bounds.width * scale,
                 bounds.height * scale,
             ],
-            std::time::Instant::now(),
-        ));
+            scale,
+            at: std::time::Instant::now(),
+        });
         if let Some(size) = self.hole {
             pipeline.prepare_hole(device, queue, self.shared.id, size, bounds, scale);
             return;
@@ -252,8 +263,11 @@ impl shader::Pipeline for Pipeline {
         // On Direct3D 12 (the window drawn into a visual, Windows) wgpu's
         // device does not say; our iced_wgpu notes it from the adapter.
         #[cfg(windows)]
-        let vendor = vendor_of(device)
-            .or_else(|| iced_wgpu::window::composition::ADAPTER_VENDOR.get().copied());
+        let vendor = vendor_of(device).or_else(|| {
+            iced_wgpu::window::composition::ADAPTER_VENDOR
+                .get()
+                .copied()
+        });
         #[cfg(not(windows))]
         let vendor = vendor_of(device);
         if let Some(vendor) = vendor {
@@ -304,31 +318,33 @@ impl shader::Pipeline for Pipeline {
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
-        let make_pipeline = |entry_point: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("hh-player yuv pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some(entry_point),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            multiview: None,
-            cache: None,
-        });
+        let make_pipeline = |entry_point: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("hh-player yuv pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(entry_point),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                multiview: None,
+                cache: None,
+            })
+        };
         let pipeline = make_pipeline("fs_main");
         let hole_pipeline = make_pipeline("fs_hole");
         let blank = device
@@ -473,7 +489,18 @@ impl Pipeline {
             inset(sy, bounds.height),
             0.0,
             0.0,
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
         ];
         let mut bytes = [0u8; UNIFORM_BYTES];
         for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
@@ -530,7 +557,18 @@ impl Pipeline {
         };
         let linear = if self.linear_target { 1.0 } else { 0.0 };
         let values: [[f32; 4]; 4] = [
-            [sx, sy, linear, if frame.wide { 2.0 } else if frame.interleaved { 1.0 } else { 0.0 }],
+            [
+                sx,
+                sy,
+                linear,
+                if frame.wide {
+                    2.0
+                } else if frame.interleaved {
+                    1.0
+                } else {
+                    0.0
+                },
+            ],
             frame.matrix[0],
             frame.matrix[1],
             frame.matrix[2],
@@ -553,13 +591,9 @@ impl Pipeline {
         let Some((width, height, interop, wide)) = link.wanted.filter(|_| !link.failed) else {
             return;
         };
-        if link
-            .pool
-            .as_ref()
-            .is_some_and(|pool| {
-                (pool.width, pool.height, pool.interop, pool.wide) == (width, height, interop, wide)
-            })
-        {
+        if link.pool.as_ref().is_some_and(|pool| {
+            (pool.width, pool.height, pool.interop, pool.wide) == (width, height, interop, wide)
+        }) {
             return;
         }
         let textures = match zerocopy::Textures::create(device, width, height, interop, wide) {
@@ -668,11 +702,24 @@ impl Pipeline {
 
     /// TEMP: reads one middle row of a slot's luma and chroma back through
     /// Vulkan and logs when they are black.
-    fn probe(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, surface: u64, slot: &zerocopy::Slot) {
-        let Some(target) = self.shared_targets.get(&surface) else { return };
+    fn probe(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface: u64,
+        slot: &zerocopy::Slot,
+    ) {
+        let Some(target) = self.shared_targets.get(&surface) else {
+            return;
+        };
         // Plane views of one Direct3D image cannot be copied from.
-        if target.textures.pool.id != slot.pool.id || slot.pool.interop == zerocopy::Interop::D3d11 { return; }
-        let Some(textures) = target.textures.slots.get(slot.index) else { return };
+        if target.textures.pool.id != slot.pool.id || slot.pool.interop == zerocopy::Interop::D3d11
+        {
+            return;
+        }
+        let Some(textures) = target.textures.slots.get(slot.index) else {
+            return;
+        };
         let index = slot.index;
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("probe"),
@@ -680,38 +727,59 @@ impl Pipeline {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("probe") });
-        for (i, (texture, px)) in [(&textures[0], 256u32), (&textures[1], 128u32)].into_iter().enumerate() {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("probe"),
+        });
+        for (i, (texture, px)) in [(&textures[0], 256u32), (&textures[1], 128u32)]
+            .into_iter()
+            .enumerate()
+        {
             let size = texture.size();
             encoder.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo {
                     texture,
                     mip_level: 0,
-                    origin: wgpu::Origin3d { x: size.width / 2 - px / 2, y: size.height / 2, z: 0 },
+                    origin: wgpu::Origin3d {
+                        x: size.width / 2 - px / 2,
+                        y: size.height / 2,
+                        z: 0,
+                    },
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::TexelCopyBufferInfo {
                     buffer: &buffer,
-                    layout: wgpu::TexelCopyBufferLayout { offset: 256 * i as u64, bytes_per_row: Some(256), rows_per_image: None },
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 256 * i as u64,
+                        bytes_per_row: Some(256),
+                        rows_per_image: None,
+                    },
                 },
-                wgpu::Extent3d { width: px, height: 1, depth_or_array_layers: 1 },
+                wgpu::Extent3d {
+                    width: px,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
             );
         }
         queue.submit([encoder.finish()]);
         let probe = buffer.clone();
-        buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-            if result.is_err() { return; }
-            let data = probe.slice(..).get_mapped_range();
-            let avg = |b: &[u8]| b.iter().map(|&x| x as u32).sum::<u32>() / b.len() as u32;
-            let (y, c) = (avg(&data[..256]), avg(&data[256..]));
-            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if y < 20 || n % 240 == 0 {
-                log::debug!("VKPROBE #{n} slot {index} luma avg {y} chroma avg {c}");
-            }
-            drop(data);
-            probe.unmap();
-        });
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                if result.is_err() {
+                    return;
+                }
+                let data = probe.slice(..).get_mapped_range();
+                let avg = |b: &[u8]| b.iter().map(|&x| x as u32).sum::<u32>() / b.len() as u32;
+                let (y, c) = (avg(&data[..256]), avg(&data[256..]));
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if y < 20 || n % 240 == 0 {
+                    log::debug!("VKPROBE #{n} slot {index} luma avg {y} chroma avg {c}");
+                }
+                drop(data);
+                probe.unmap();
+            });
     }
 
     /// Keeps `frame` until the GPU has finished the work this prepare is

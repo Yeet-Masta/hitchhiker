@@ -186,6 +186,10 @@ and the window is not redrawn for every frame (see `crates/player/README.md`,
 without copying them through system memory` instead: NVIDIA cards share
 frames through CUDA, others (Intel, AMD) through Direct3D 11 textures.
 
+On Linux under Wayland the same layer exists for VA-API decoding (Intel,
+AMD), as a subsurface beneath the window, but it is not on by default: it
+has not yet been run on a real Wayland session. `HH_LAYER=1` turns it on.
+
 ### Optional: the GStreamer backend
 
 A second player backend built on iced_video_player is kept in the tree but

@@ -72,8 +72,8 @@ pub(super) enum Interop {
     Vaapi,
     D3d11,
     /// Frames kept on the decoder's own device for the video layer
-    /// (`layer.rs`); the renderer has no part in them.
-    #[cfg(windows)]
+    /// (`layer.rs`, `layer_wayland.rs`); the renderer has no part in them.
+    #[cfg(any(windows, target_os = "linux"))]
     Layer,
 }
 
@@ -112,7 +112,7 @@ enum Memory {
     #[cfg(windows)]
     D3d11(Vec<ShareHandle>),
     /// The textures belong to the video layer, which keeps them itself.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     Layer,
 }
 
@@ -145,7 +145,7 @@ impl Drop for Slot {
 
 impl Pool {
     /// The slots of a video layer's textures (see `layer.rs`).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn for_layer(width: u32, height: u32, wide: bool) -> Arc<Self> {
         Arc::new(Pool {
             id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
@@ -158,7 +158,7 @@ impl Pool {
         })
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn slots(&self) -> usize {
         SLOTS
     }
@@ -230,7 +230,9 @@ impl Textures {
             #[allow(unreachable_patterns)]
             _ => {
                 let _ = (device, width, height, wide);
-                Err(format!("zero-copy display with {interop:?} is not implemented here"))
+                Err(format!(
+                    "zero-copy display with {interop:?} is not implemented here"
+                ))
             }
         }
     }
@@ -264,7 +266,13 @@ impl Textures {
         let [luma, chroma] = plane_formats(wide);
         let sizes = [
             (width, height, luma.0, luma.1, luma.2),
-            (width.div_ceil(2), height.div_ceil(2), chroma.0, chroma.1, chroma.2),
+            (
+                width.div_ceil(2),
+                height.div_ceil(2),
+                chroma.0,
+                chroma.1,
+                chroma.2,
+            ),
         ];
 
         // SAFETY: the handles taken from wgpu's device are used only while
@@ -379,11 +387,18 @@ impl Textures {
                             return Err(format!("could not allocate shared image memory: {e}"));
                         }
                     };
-                    log::debug!("ZCLIFE vulkan creates image {:?} mem {:?} {}x{}", image, memory, plane_width, plane_height);
+                    log::debug!(
+                        "ZCLIFE vulkan creates image {:?} mem {:?} {}x{}",
+                        image,
+                        memory,
+                        plane_width,
+                        plane_height
+                    );
                     let release = {
                         let raw = raw.clone();
                         move || {
-                            log::debug!("ZCLIFE vulkan frees image {:?}", image); raw.destroy_image(image, None);
+                            log::debug!("ZCLIFE vulkan frees image {:?}", image);
+                            raw.destroy_image(image, None);
                             raw.free_memory(memory, None);
                         }
                     };
@@ -503,14 +518,17 @@ pub(super) struct CudaPlane {
 }
 
 /// A decoded frame still in GPU memory.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[allow(dead_code)] // Each platform reads only its own variants.
 pub(super) enum Source {
     /// Luma, then chroma.
     Cuda([CudaPlane; 2]),
     /// A `VASurfaceID`, both planes in one.
     Vaapi(u32),
     /// An `ID3D11Texture2D` array and the frame's slice of it.
-    D3d11 { texture: *mut std::ffi::c_void, slice: u32 },
+    D3d11 {
+        texture: *mut std::ffi::c_void,
+        slice: u32,
+    },
 }
 
 impl Source {
@@ -567,7 +585,9 @@ impl Importer {
             #[allow(unreachable_patterns)]
             interop => {
                 let _ = context;
-                Err(format!("zero-copy display with {interop:?} is not implemented here"))
+                Err(format!(
+                    "zero-copy display with {interop:?} is not implemented here"
+                ))
             }
         }
     }
@@ -823,7 +843,11 @@ mod cuda {
                 }
                 Ok(())
             })?;
-            log::debug!("ZCLIFE cuda imported pool {} slot0 luma mem {:?}", importer.pool_id, importer.slots.first().map(|s| s[0].memory));
+            log::debug!(
+                "ZCLIFE cuda imported pool {} slot0 luma mem {:?}",
+                importer.pool_id,
+                importer.slots.first().map(|s| s[0].memory)
+            );
             Ok(importer)
         }
 
@@ -995,7 +1019,10 @@ mod cuda {
                 // it often did, and drew a frame with an empty luma plane
                 // (near black, tinted by the chroma).
                 // SAFETY: the context is current (`with_context`).
-                check(unsafe { (importer.api.synchronize)() }, "waiting for a frame copy")?;
+                check(
+                    unsafe { (importer.api.synchronize)() },
+                    "waiting for a frame copy",
+                )?;
                 Ok(())
             })
         }
@@ -1286,6 +1313,9 @@ mod dmabuf {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) use vaapi::{Exported, Importer as VaapiImporter};
+
+#[cfg(target_os = "linux")]
 mod vaapi {
     //! The decode thread's half for VA-API: each slot's dma-buf as a VA
     //! surface, filled by the video processor. libva is loaded at run time,
@@ -1415,6 +1445,7 @@ mod vaapi {
     type RenderPicture = unsafe extern "C" fn(Display, Id, *mut Id, c_int) -> Status;
     type EndPicture = unsafe extern "C" fn(Display, Id) -> Status;
     type SyncSurface = unsafe extern "C" fn(Display, Id) -> Status;
+    type ExportSurfaceHandle = unsafe extern "C" fn(Display, Id, u32, u32, *mut c_void) -> Status;
 
     struct Api {
         create_surfaces: CreateSurfaces,
@@ -1429,6 +1460,8 @@ mod vaapi {
         render_picture: RenderPicture,
         end_picture: EndPicture,
         sync_surface: SyncSurface,
+        /// Absent from libva before 2.1; only the video layer needs it.
+        export_surface_handle: Option<ExportSurfaceHandle>,
         // Keeps the function pointers above valid.
         _library: libloading::Library,
     }
@@ -1460,6 +1493,10 @@ mod vaapi {
                     render_picture: symbol!("vaRenderPicture"),
                     end_picture: symbol!("vaEndPicture"),
                     sync_surface: symbol!("vaSyncSurface"),
+                    export_surface_handle: library
+                        .get::<ExportSurfaceHandle>(b"vaExportSurfaceHandle\0")
+                        .ok()
+                        .map(|symbol| *symbol),
                     _library: library,
                 })
             }
@@ -1472,6 +1509,18 @@ mod vaapi {
         } else {
             Err(format!("VA-API: {what} failed with status {status}"))
         }
+    }
+
+    /// A surface shared as dma-bufs (`Importer::export`).
+    pub(in super::super) struct Exported {
+        /// DRM fourcc of the whole picture (NV12, P010).
+        pub fourcc: u32,
+        pub width: u32,
+        pub height: u32,
+        /// The buffers, each with its format modifier.
+        pub objects: Vec<(std::os::fd::OwnedFd, u64)>,
+        /// Per plane: which buffer, where in it, bytes per row.
+        pub planes: Vec<(usize, u32, u32)>,
     }
 
     pub(in super::super) struct Importer {
@@ -1510,6 +1559,118 @@ mod vaapi {
                 let surface = importer.import(buffer)?;
                 importer.surfaces.push(surface);
             }
+            importer.start_processor()?;
+            Ok(importer)
+        }
+
+        /// Like `new`, for a pool whose memory nobody else made (the video
+        /// layer's, `Memory::Layer`): the surfaces are made here, to be
+        /// shared with the compositor through `export`.
+        pub fn new_owned(pool: &Arc<Pool>, display: *mut c_void) -> Result<Self, String> {
+            let Memory::Layer = &pool.memory else {
+                return Err("the pool is not the video layer's".to_owned());
+            };
+            let mut importer = Self {
+                api: Api::load()?,
+                display,
+                pool_id: pool.id,
+                width: pool.width,
+                height: pool.height,
+                wide: pool.wide,
+                surfaces: vec![0; pool.slots()],
+                config: None,
+                context: None,
+            };
+            if importer.api.export_surface_handle.is_none() {
+                importer.surfaces.clear();
+                return Err("libva is too old to share surfaces (before 2.1)".to_owned());
+            }
+            // SAFETY: the out array holds as many ids as asked for.
+            let status = unsafe {
+                (importer.api.create_surfaces)(
+                    display,
+                    if importer.wide {
+                        VA_RT_FORMAT_YUV420_10
+                    } else {
+                        VA_RT_FORMAT_YUV420
+                    },
+                    importer.width,
+                    importer.height,
+                    importer.surfaces.as_mut_ptr(),
+                    importer.surfaces.len() as c_uint,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if status != 0 {
+                importer.surfaces.clear();
+                return Err(format!(
+                    "VA-API: creating surfaces failed with status {status}"
+                ));
+            }
+            importer.start_processor()?;
+            Ok(importer)
+        }
+
+        /// Surface `index` as dma-bufs, for the compositor. The descriptors
+        /// are new and ours to close.
+        pub fn export(&self, index: usize) -> Result<Exported, String> {
+            const READ_ONLY: u32 = 0x1;
+            const COMPOSED_LAYERS: u32 = 0x8;
+            let surface = *self.surfaces.get(index).ok_or("no such surface")?;
+            let export = self
+                .api
+                .export_surface_handle
+                .ok_or("libva cannot share surfaces")?;
+            let mut descriptor = PrimeDescriptor::default();
+            // SAFETY: the descriptor is the struct the call fills in.
+            check(
+                unsafe {
+                    export(
+                        self.display,
+                        surface,
+                        VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 as u32,
+                        READ_ONLY | COMPOSED_LAYERS,
+                        (&mut descriptor as *mut PrimeDescriptor).cast(),
+                    )
+                },
+                "sharing a surface",
+            )?;
+            let count = (descriptor.num_objects as usize).min(4);
+            let objects: Vec<(std::os::fd::OwnedFd, u64)> = descriptor.objects[..count]
+                .iter()
+                .map(|object| {
+                    // SAFETY: the call made this descriptor for us.
+                    let fd = unsafe { std::os::fd::FromRawFd::from_raw_fd(object.fd) };
+                    (fd, object.modifier)
+                })
+                .collect();
+            if descriptor.num_layers != 1 {
+                return Err("the shared surface is not one layer".to_owned());
+            }
+            let layer = descriptor.layers[0];
+            let planes = (0..(layer.num_planes as usize).min(4))
+                .map(|plane| {
+                    (
+                        layer.object_index[plane] as usize,
+                        layer.offset[plane],
+                        layer.pitch[plane],
+                    )
+                })
+                .collect();
+            Ok(Exported {
+                fourcc: layer.drm_format,
+                width: descriptor.width,
+                height: descriptor.height,
+                objects,
+                planes,
+            })
+        }
+
+        /// Sets up the video processor that copies frames into the surfaces.
+        fn start_processor(&mut self) -> Result<(), String> {
+            let display = self.display;
+            let importer = self;
             // SAFETY: `display` is the decoder's live display; the out
             // pointers are valid for each call.
             unsafe {
@@ -1542,7 +1703,7 @@ mod vaapi {
                 )?;
                 importer.context = Some(context);
             }
-            Ok(importer)
+            Ok(())
         }
 
         pub fn pool_id(&self) -> u64 {
@@ -1610,7 +1771,11 @@ mod vaapi {
                 unsafe {
                     (self.api.create_surfaces)(
                         self.display,
-                        if self.wide { VA_RT_FORMAT_YUV420_10 } else { VA_RT_FORMAT_YUV420 },
+                        if self.wide {
+                            VA_RT_FORMAT_YUV420_10
+                        } else {
+                            VA_RT_FORMAT_YUV420
+                        },
                         self.width,
                         self.height,
                         &mut surface,
@@ -1671,13 +1836,19 @@ mod vaapi {
                     )
                 })
                 .and_then(|()| {
-                    check((self.api.end_picture)(self.display, context), "finishing a frame copy")
+                    check(
+                        (self.api.end_picture)(self.display, context),
+                        "finishing a frame copy",
+                    )
                 });
                 (self.api.destroy_buffer)(self.display, buffer);
                 result?;
                 // As with CUDA: the renderer must not sample the slot before
                 // the copy has landed.
-                check((self.api.sync_surface)(self.display, target), "waiting for a frame copy")
+                check(
+                    (self.api.sync_surface)(self.display, target),
+                    "waiting for a frame copy",
+                )
             }
         }
     }
@@ -1725,8 +1896,8 @@ mod d3d11 {
         DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4, IDXGIResource1,
-        DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE,
+        CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4, IDXGIResource1, DXGI_SHARED_RESOURCE_READ,
+        DXGI_SHARED_RESOURCE_WRITE,
     };
 
     use super::{plane_formats, Interop, Memory, Pool, ShareHandle, Textures, NEXT_POOL_ID, SLOTS};
@@ -1758,7 +1929,10 @@ mod d3d11 {
 
     fn formats(wide: bool) -> (DXGI_FORMAT, vk::Format) {
         if wide {
-            (DXGI_FORMAT_P010, vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16)
+            (
+                DXGI_FORMAT_P010,
+                vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+            )
         } else {
             (DXGI_FORMAT_NV12, vk::Format::G8_B8R8_2PLANE_420_UNORM)
         }
@@ -1829,8 +2003,14 @@ mod d3d11 {
             let mut properties =
                 vk::ImageFormatProperties2::default().push_next(&mut external_properties);
             instance
-                .get_physical_device_image_format_properties2(physical, &format_info, &mut properties)
-                .map_err(|e| format!("Direct3D {dxgi_format:?} textures cannot be imported: {e}"))?;
+                .get_physical_device_image_format_properties2(
+                    physical,
+                    &format_info,
+                    &mut properties,
+                )
+                .map_err(|e| {
+                    format!("Direct3D {dxgi_format:?} textures cannot be imported: {e}")
+                })?;
             if !external_properties
                 .external_memory_properties
                 .external_memory_features
@@ -1872,8 +2052,18 @@ mod d3d11 {
 
             let [luma, chroma] = plane_formats(wide);
             let planes = [
-                (texture_width, texture_height, luma.2, vk::ImageAspectFlags::PLANE_0),
-                (texture_width / 2, texture_height / 2, chroma.2, vk::ImageAspectFlags::PLANE_1),
+                (
+                    texture_width,
+                    texture_height,
+                    luma.2,
+                    vk::ImageAspectFlags::PLANE_0,
+                ),
+                (
+                    texture_width / 2,
+                    texture_height / 2,
+                    chroma.2,
+                    vk::ImageAspectFlags::PLANE_1,
+                ),
             ];
             let mut slots = Vec::with_capacity(SLOTS);
             let mut handles = Vec::with_capacity(SLOTS);
@@ -1884,11 +2074,15 @@ mod d3d11 {
                     MipLevels: 1,
                     ArraySize: 1,
                     Format: dxgi_format,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     Usage: D3D11_USAGE_DEFAULT,
                     BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
                     CPUAccessFlags: 0,
-                    MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0)
+                    MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0
+                        | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0)
                         as u32,
                 };
                 let mut texture = None;
@@ -1927,9 +2121,9 @@ mod d3d11 {
                     .sharing_mode(vk::SharingMode::EXCLUSIVE)
                     .initial_layout(vk::ImageLayout::UNDEFINED)
                     .push_next(&mut external);
-                let image = raw
-                    .create_image(&info, None)
-                    .map_err(|e| format!("could not create an image for a Direct3D texture: {e}"))?;
+                let image = raw.create_image(&info, None).map_err(|e| {
+                    format!("could not create an image for a Direct3D texture: {e}")
+                })?;
                 let requirements = raw.get_image_memory_requirements(image);
                 let mut handle_properties = vk::MemoryWin32HandlePropertiesKHR::default();
                 let importable = import
@@ -2078,8 +2272,14 @@ mod d3d11 {
                     .iter()
                     .map(|handle| {
                         device1
-                            .OpenSharedResource1::<ID3D11Texture2D>(HANDLE(handle.as_raw_handle() as _))
-                            .map_err(|e| format!("could not open a shared texture on the decoder's card: {e}"))
+                            .OpenSharedResource1::<ID3D11Texture2D>(HANDLE(
+                                handle.as_raw_handle() as _
+                            ))
+                            .map_err(|e| {
+                                format!(
+                                    "could not open a shared texture on the decoder's card: {e}"
+                                )
+                            })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut done = None;
@@ -2127,7 +2327,12 @@ mod d3d11 {
 
         /// Copies slice `slice` of the decoder's texture array `source` into
         /// slot `index`, and waits until the GPU has done it.
-        pub fn copy(&mut self, index: usize, source: *mut c_void, slice: u32) -> Result<(), String> {
+        pub fn copy(
+            &mut self,
+            index: usize,
+            source: *mut c_void,
+            slice: u32,
+        ) -> Result<(), String> {
             let target = self.textures.get(index).ok_or("no such texture slot")?;
             // SAFETY: `source` is the live texture of the frame being shown.
             let source = unsafe { ID3D11Texture2D::from_raw_borrowed(&source) }

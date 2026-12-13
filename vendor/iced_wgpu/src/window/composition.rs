@@ -11,11 +11,16 @@
 //! Asked for with `HH_COMPOSITION=1` before the window opens. Needs the
 //! Direct3D 12 backend; anything that fails leaves the window drawn as
 //! before.
+//!
+//! On Wayland the same request draws the window with premultiplied alpha
+//! and publishes its `wl_surface` ([`wayland`]); the player puts the video
+//! in a subsurface beneath it.
 #![allow(unsafe_code)]
 
-/// Whether the program asked for the window's content as a visual.
+/// Whether the program asked for the window's content as a visual (on
+/// Wayland: with premultiplied alpha, its surface published).
 pub fn wanted() -> bool {
-    cfg!(windows)
+    cfg!(any(windows, target_os = "linux"))
         && matches!(
             std::env::var("HH_COMPOSITION")
                 .unwrap_or_default()
@@ -30,6 +35,43 @@ pub fn wanted() -> bool {
 /// For code that needs it outside wgpu's own types (on Direct3D 12 there is
 /// no other way to ask from a device).
 pub static ADAPTER_VENDOR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// The window's `wl_display` and `wl_surface`, set once it is drawn with
+/// premultiplied alpha.
+#[cfg(target_os = "linux")]
+static WAYLAND: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+
+/// The window's Wayland display and surface (raw `wl_display` and
+/// `wl_surface` pointers), when its content can show a subsurface placed
+/// beneath it through transparent pixels.
+#[cfg(target_os = "linux")]
+pub fn wayland() -> Option<(*mut std::ffi::c_void, *mut std::ffi::c_void)> {
+    WAYLAND.get().map(|&(display, surface)| (display as _, surface as _))
+}
+
+/// The display and surface of `window`, where it is a Wayland window.
+#[cfg(target_os = "linux")]
+pub(crate) fn wayland_of(
+    window: &(impl wgpu::rwh::HasWindowHandle + wgpu::rwh::HasDisplayHandle),
+) -> Option<(usize, usize)> {
+    let display = match window.display_handle().ok()?.as_raw() {
+        wgpu::rwh::RawDisplayHandle::Wayland(handle) => handle.display.as_ptr() as usize,
+        _ => return None,
+    };
+    match window.window_handle().ok()?.as_raw() {
+        wgpu::rwh::RawWindowHandle::Wayland(handle) => {
+            Some((display, handle.surface.as_ptr() as usize))
+        }
+        _ => None,
+    }
+}
+
+/// Notes that the Wayland window `handles` is drawn with premultiplied
+/// alpha.
+#[cfg(target_os = "linux")]
+pub(crate) fn publish_wayland(handles: (usize, usize)) {
+    let _ = WAYLAND.set(handles);
+}
 
 #[cfg(windows)]
 pub use imp::*;

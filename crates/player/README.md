@@ -110,7 +110,7 @@ decoder, then uploaded as textures. With NVDEC and wgpu on Vulkan they skip
 the middle (`oxi/zerocopy.rs`). Linux and Windows share the code; the only
 difference is how texture memory is named when it changes hands (a file
 descriptor, which CUDA takes over, or an NT handle, which stays ours to
-close). The Windows half has been type-checked but not yet run.
+close).
 
 1. The decode thread sees its first hardware frame and asks for a pool of
    textures of that size.
@@ -181,6 +181,31 @@ Vulkan as before; no layer for a stream, and the picture is drawn in the
 window (on Direct3D 12, by copying, as Vulkan's zero-copy import is not
 there). `HH_LAYER=off` turns the layer off.
 
+### The video layer on Wayland
+
+The same idea on Linux (`oxi/layer_wayland.rs`), for VA-API decoding
+(Intel, AMD). Not on by default yet: it builds and type-checks, but has not
+been run on a real Wayland session. `HH_LAYER=1` asks for it.
+
+1. `prefer_video_layer` sets `HH_COMPOSITION=1`; on Wayland our iced_wgpu
+   then asks for premultiplied alpha and, when the surface offers it,
+   publishes the window's `wl_display` and `wl_surface`
+   (`composition::wayland`).
+2. The decode thread makes VA surfaces of its own (`VaapiImporter::new_owned`)
+   and copies each frame into one with the video processor, as the
+   zero-copy path does into the renderer's buffers.
+3. Each surface is exported once as dma-bufs (`vaExportSurfaceHandle`) and
+   handed to the compositor through `zwp_linux_dmabuf_v1` as a `wl_buffer`.
+4. A layer thread, on its own connection to the window's display, attaches
+   the buffer of the frame due to a desynchronised subsurface placed below
+   the window, and lets `wp_viewporter` scale it to the widget. The window
+   leaves the same transparent hole as on Windows. A slot goes back to the
+   decoder once the compositor releases its buffer.
+
+The compositor needs `wl_subcompositor`, `wp_viewporter` and
+`zwp_linux_dmabuf_v1` version 2 or later; without them, or with any failure,
+the picture is drawn in the window as before.
+
 ### What the fork changes
 
 Against upstream `e45ca79`, on branch `player`:
@@ -220,3 +245,5 @@ Against upstream `e45ca79`, on branch `player`:
 
 - No switching between manifest variants while playing.
 - A source with no audio device falls back to a wall clock without sound.
+- The Wayland layer has not been run (see above). On Windows the layer's
+  colour conversion for BT.601 and full-range video is written but unchecked.

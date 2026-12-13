@@ -13,7 +13,7 @@ default = ["oxivideo"]
 gstreamer = ["dep:iced_video_player", "dep:url", "dep:gst", "dep:gst-app"]
 # `OxiVideoBackend`: our oxivideo fork (FFmpeg decoding) plus cpal for sound.
 # Needs the FFmpeg development packages and libclang at build time.
-oxivideo = ["dep:gpu-video", "dep:cpal", "dep:ash", "dep:libloading", "dep:windows", "dep:iced_wgpu"]
+oxivideo = ["dep:gpu-video", "dep:cpal", "dep:ash", "dep:libloading", "dep:windows", "dep:iced_wgpu", "dep:wayland-client", "dep:wayland-backend", "dep:wayland-protocols"]
 
 [dependencies]
 iced = { workspace = true }
@@ -42,3 +42,12 @@ libloading = { version = "0.8", optional = true }
 [target.'cfg(windows)'.dependencies]
 iced_wgpu = { version = "0.14", optional = true }
 windows = { version = "0.62", optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_DirectComposition", "Win32_Graphics_Direct3D_Fxc"] }
+
+# The video layer on Wayland (layer_wayland.rs): a subsurface beneath the
+# window, sharing the decoder's VA surfaces with the compositor as dma-bufs.
+# `client_system` speaks through the libwayland connection the window has.
+[target.'cfg(target_os = "linux")'.dependencies]
+iced_wgpu = { version = "0.14", optional = true }
+wayland-client = { version = "0.31", optional = true }
+wayland-backend = { version = "0.3", optional = true, features = ["client_system"] }
+wayland-protocols = { version = "0.32", optional = true, features = ["client"] }

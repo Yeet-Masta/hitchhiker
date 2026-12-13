@@ -34,7 +34,9 @@ use std::time::Duration;
 use iced_wgpu::window::composition;
 use windows::core::{Interface, BOOL, PCSTR};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
-use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D};
+use windows::Win32::Graphics::Direct3D::{
+    ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D,
+};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -165,8 +167,15 @@ impl Feeder {
                 Height: even(height),
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: if wide { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 },
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Format: if wide {
+                    DXGI_FORMAT_P010
+                } else {
+                    DXGI_FORMAT_NV12
+                },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Usage: D3D11_USAGE_DEFAULT,
                 // Render target too: with shader-resource alone the Intel
                 // driver refuses the video processor's input view.
@@ -193,8 +202,12 @@ impl Feeder {
         let stop = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = {
-            let (gpu, pool, stop, shared) =
-                (gpu.clone(), pool.clone(), stop.clone(), Arc::downgrade(owner));
+            let (gpu, pool, stop, shared) = (
+                gpu.clone(),
+                pool.clone(),
+                stop.clone(),
+                Arc::downgrade(owner),
+            );
             std::thread::Builder::new()
                 .name("hh-video-layer".to_owned())
                 .spawn(move || {
@@ -259,7 +272,9 @@ impl Feeder {
         self.gpu.locked(|context| {
             // SAFETY: both textures are live; decoder textures have one mip
             // level, so the slice is the subresource.
-            unsafe { context.CopySubresourceRegion(target, 0, 0, 0, 0, source, slice, Some(&region)) }
+            unsafe {
+                context.CopySubresourceRegion(target, 0, 0, 0, 0, source, slice, Some(&region))
+            }
         });
         Ok(())
     }
@@ -300,7 +315,10 @@ impl Presenter {
         // SAFETY: plain COM calls on live objects; the device is the
         // decoder's, free-threaded.
         unsafe {
-            let dxgi: IDXGIDevice = gpu.device.cast().map_err(|e| format!("no DXGI device: {e}"))?;
+            let dxgi: IDXGIDevice = gpu
+                .device
+                .cast()
+                .map_err(|e| format!("no DXGI device: {e}"))?;
             let adapter = dxgi.GetAdapter().map_err(|e| format!("no adapter: {e}"))?;
             let factory: IDXGIFactory2 = adapter
                 .GetParent()
@@ -316,7 +334,10 @@ impl Presenter {
                 Height: size.1,
                 Format: DXGI_FORMAT_NV12,
                 Stereo: BOOL(0),
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 3,
                 Scaling: DXGI_SCALING_STRETCH,
@@ -352,8 +373,9 @@ impl Presenter {
                     (false, false) => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
                     (false, true) => DXGI_COLOR_SPACE_YCBCR_FULL_G22_NONE_P709_X601,
                 };
-                let chain: IDXGISwapChain3 =
-                    swapchain.cast().map_err(|e| format!("the swap chain is too old: {e}"))?;
+                let chain: IDXGISwapChain3 = swapchain
+                    .cast()
+                    .map_err(|e| format!("the swap chain is too old: {e}"))?;
                 chain
                     .SetColorSpace1(space)
                     .map_err(|e| format!("the compositor refuses the colour space: {e}"))?;
@@ -401,15 +423,20 @@ impl Presenter {
             let blob_bytes = |blob: &ID3DBlob| {
                 // SAFETY: the blob owns that many bytes.
                 unsafe {
-                    std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
-                        .to_vec()
+                    std::slice::from_raw_parts(
+                        blob.GetBufferPointer().cast::<u8>(),
+                        blob.GetBufferSize(),
+                    )
+                    .to_vec()
                 }
             };
             match (result, code) {
                 (Ok(()), Some(code)) => Ok(blob_bytes(&code)),
                 (result, _) => Err(format!(
                     "the layer's shader does not compile: {result:?} {}",
-                    errors.map(|e| String::from_utf8_lossy(&blob_bytes(&e)).into_owned()).unwrap_or_default()
+                    errors
+                        .map(|e| String::from_utf8_lossy(&blob_bytes(&e)).into_owned())
+                        .unwrap_or_default()
                 )),
             }
         };
@@ -464,20 +491,24 @@ impl Presenter {
             } else {
                 (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM)
             };
-            let view = |texture: &ID3D11Texture2D, format| -> Result<ID3D11ShaderResourceView, String> {
-                let description = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                    Format: format,
-                    ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 },
-                    },
+            let view =
+                |texture: &ID3D11Texture2D, format| -> Result<ID3D11ShaderResourceView, String> {
+                    let description = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2D: D3D11_TEX2D_SRV {
+                                MostDetailedMip: 0,
+                                MipLevels: 1,
+                            },
+                        },
+                    };
+                    let mut view = None;
+                    device
+                        .CreateShaderResourceView(texture, Some(&description), Some(&mut view))
+                        .map_err(|e| format!("no view of a frame's plane: {e}"))?;
+                    view.ok_or_else(|| "Direct3D gave no view".to_owned())
                 };
-                let mut view = None;
-                device
-                    .CreateShaderResourceView(texture, Some(&description), Some(&mut view))
-                    .map_err(|e| format!("no view of a frame's plane: {e}"))?;
-                view.ok_or_else(|| "Direct3D gave no view".to_owned())
-            };
             let planes = gpu
                 .textures
                 .iter()
@@ -485,8 +516,9 @@ impl Presenter {
                 .collect::<Result<Vec<_>, String>>()?;
             // In flip-model swap chains under Direct3D 11, buffer 0 is always
             // the one to draw into: a view of it stays valid across presents.
-            let buffer: ID3D11Texture2D =
-                swapchain.GetBuffer(0).map_err(|e| format!("no back buffer: {e}"))?;
+            let buffer: ID3D11Texture2D = swapchain
+                .GetBuffer(0)
+                .map_err(|e| format!("no back buffer: {e}"))?;
             let mut target = None;
             device
                 .CreateRenderTargetView(&buffer, None, Some(&mut target))
@@ -506,8 +538,10 @@ impl Presenter {
     /// Moves and scales the layer to the picture's place inside the widget
     /// (letterboxed, as `surface.rs` draws it), or takes it off screen.
     fn place(&mut self, placement: Option<[f32; 4]>) -> Result<(), String> {
-        let chain: IDXGISwapChain2 =
-            self.swapchain.cast().map_err(|e| format!("the swap chain is too old: {e}"))?;
+        let chain: IDXGISwapChain2 = self
+            .swapchain
+            .cast()
+            .map_err(|e| format!("the swap chain is too old: {e}"))?;
         let result = composition::with(|tree| {
             // SAFETY: plain COM calls on live objects, under the tree's lock.
             unsafe {
@@ -563,11 +597,15 @@ impl Presenter {
                         .swapchain
                         .GetBuffer(0)
                         .map_err(|e| format!("no back buffer: {e}"))?;
-                    self.gpu.locked(|context| context.CopyResource(&buffer, texture));
+                    self.gpu
+                        .locked(|context| context.CopyResource(&buffer, texture));
                 }
                 Some(converter) => {
-                    let [luma, chroma] =
-                        converter.planes.get(index).ok_or("no such texture slot")?.clone();
+                    let [luma, chroma] = converter
+                        .planes
+                        .get(index)
+                        .ok_or("no such texture slot")?
+                        .clone();
                     if converter.matrix.get() != Some(matrix) {
                         let mut constants = [0f32; 16];
                         for (row, values) in matrix.iter().enumerate() {
@@ -575,7 +613,11 @@ impl Presenter {
                         }
                         // A 10-bit code c sits in a 16-bit sample as c * 64;
                         // the matrix expects 8-bit samples' c / 255 scale.
-                        constants[12] = if self.gpu.wide { 65535.0 / (64.0 * 1020.0) } else { 1.0 };
+                        constants[12] = if self.gpu.wide {
+                            65535.0 / (64.0 * 1020.0)
+                        } else {
+                            1.0
+                        };
                         self.gpu.locked(|context| {
                             context.UpdateSubresource(
                                 &converter.constants,
@@ -656,7 +698,9 @@ impl Presenter {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let Some(shared) = shared.upgrade() else { return Ok(()) };
+            let Some(shared) = shared.upgrade() else {
+                return Ok(());
+            };
             if shared.interrupted() {
                 return Ok(());
             }
@@ -664,8 +708,8 @@ impl Presenter {
             // Follow the widget, and leave the screen while it is not drawn.
             let placed = *shared.placement.lock().unwrap_or_else(|e| e.into_inner());
             let visible = placed
-                .filter(|(_, at)| at.elapsed() < STALE)
-                .map(|(rect, _)| rect);
+                .filter(|placed| placed.at.elapsed() < STALE)
+                .map(|placed| placed.rect);
             let mut redraw = false;
             if visible != self.placement {
                 redraw = visible.is_some() && !self.shown;

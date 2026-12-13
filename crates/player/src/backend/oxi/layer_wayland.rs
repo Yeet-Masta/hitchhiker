@@ -1,0 +1,466 @@
+//! The video on a layer of its own (Linux, Wayland): a subsurface beneath
+//! the window.
+//!
+//! The same idea as `layer.rs` on Windows. Our iced_wgpu draws the window
+//! with premultiplied alpha and publishes its `wl_surface`; the video goes
+//! into a desynchronised subsurface placed below it, and the window leaves a
+//! transparent hole where the picture is. Every frame then reaches the
+//! compositor without the window being drawn again.
+//!
+//! ```text
+//!   decode thread                          layer thread
+//!   -------------                          ------------
+//!   Feeder::copy: the video processor      Shared::present picks the frame,
+//!   copies the decoded surface into one    attaches that surface's
+//!   of our own VA surfaces                 wl_buffer and commits
+//! ```
+//!
+//! Our surfaces are shared with the compositor as dma-bufs once, through
+//! `zwp_linux_dmabuf_v1`, and scaled by it through `wp_viewporter`. VA-API
+//! only (Intel, AMD); NVIDIA and anything that fails stay in the window.
+//!
+//! Not on by default yet: it has been type-checked but not run on a real
+//! Wayland session. `HH_LAYER=1` asks for it.
+
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::os::fd::AsFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Weak};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use iced_wgpu::window::composition;
+use wayland_client::backend::{Backend, ObjectId};
+use wayland_client::globals::{registry_queue_init, GlobalListContents};
+use wayland_client::protocol::{
+    wl_buffer, wl_compositor, wl_region, wl_registry, wl_subcompositor, wl_subsurface, wl_surface,
+};
+use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
+};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+
+use super::shared::{Placement, Shared, VideoFrame};
+use super::zerocopy::{Exported, Pool, VaapiImporter};
+
+/// A widget placement older than this means the widget is not being drawn:
+/// take the picture off screen (see `layer.rs`).
+const STALE: Duration = Duration::from_millis(1500);
+
+/// Whether the video can go on a layer: the window is a Wayland one drawn
+/// with premultiplied alpha.
+pub(super) fn wanted() -> bool {
+    !crate::layer_disabled() && composition::wayland().is_some()
+}
+
+/// The decode thread's half: copies frames into the layer's surfaces.
+pub(super) struct Feeder {
+    importer: VaapiImporter,
+    pub pool: Arc<Pool>,
+    shared: Weak<Shared>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Feeder {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.layer_active.store(false, Ordering::Release);
+        }
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Feeder {
+    /// Sets the layer up for `width` x `height` frames decoded on `display`
+    /// (the decoder's `VADisplay`).
+    pub fn new(
+        owner: &Arc<Shared>,
+        display: *mut c_void,
+        width: u32,
+        height: u32,
+        wide: bool,
+    ) -> Result<Self, String> {
+        let (wl_display, parent) =
+            composition::wayland().ok_or("the window is not drawn for a layer beneath it")?;
+        let pool = Pool::for_layer(width, height, wide);
+        let importer = VaapiImporter::new_owned(&pool, display)?;
+        let exported = (0..pool.slots())
+            .map(|index| importer.export(index))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (wl_display, parent) = (wl_display as usize, parent as usize);
+        let thread = {
+            let (pool, stop, shared) = (pool.clone(), stop.clone(), Arc::downgrade(owner));
+            std::thread::Builder::new()
+                .name("hh-video-layer".to_owned())
+                .spawn(move || {
+                    let presenter = match Presenter::new(wl_display, parent, &exported, pool.id) {
+                        Ok(presenter) => {
+                            let _ = ready_tx.send(Ok(()));
+                            presenter
+                        }
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(error));
+                            return;
+                        }
+                    };
+                    presenter.run(&pool, &shared, &stop, (width, height));
+                })
+                .map_err(|e| format!("could not start the layer thread: {e}"))?
+        };
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                return Err(error);
+            }
+            Err(_) => {
+                stop.store(true, Ordering::Release);
+                let _ = thread.join();
+                return Err("the layer did not start".to_owned());
+            }
+        }
+        *owner.layer_size.lock().unwrap_or_else(|e| e.into_inner()) = (width, height);
+        owner.layer_active.store(true, Ordering::Release);
+        Ok(Self {
+            importer,
+            pool,
+            shared: Arc::downgrade(owner),
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    /// Whether this layer is for frames of this size and depth.
+    pub fn fits(&self, width: u32, height: u32, wide: bool) -> bool {
+        (self.pool.width, self.pool.height, self.pool.wide) == (width, height, wide)
+    }
+
+    /// Copies decoded VA `surface` into surface `index`, and waits until
+    /// that is done.
+    pub fn copy(&mut self, index: usize, surface: u32) -> Result<(), String> {
+        self.importer.copy(index, surface)
+    }
+}
+
+/// What the layer thread's event queue hears.
+#[derive(Default)]
+struct State {
+    /// Buffers (by slot) the compositor has let go of since last asked.
+    released: Vec<usize>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, usize> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        slot: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            state.released.push(*slot);
+        }
+    }
+}
+
+delegate_noop!(State: ignore wl_compositor::WlCompositor);
+delegate_noop!(State: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(State: ignore wl_surface::WlSurface);
+delegate_noop!(State: ignore wl_region::WlRegion);
+delegate_noop!(State: ignore wl_subsurface::WlSubsurface);
+delegate_noop!(State: ignore zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1);
+delegate_noop!(State: ignore zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1);
+delegate_noop!(State: ignore wp_viewporter::WpViewporter);
+delegate_noop!(State: ignore wp_viewport::WpViewport);
+
+/// What the layer thread owns.
+struct Presenter {
+    connection: Connection,
+    queue: EventQueue<State>,
+    state: State,
+    surface: wl_surface::WlSurface,
+    subsurface: wl_subsurface::WlSubsurface,
+    viewport: wp_viewport::WpViewport,
+    /// One per slot.
+    buffers: Vec<wl_buffer::WlBuffer>,
+    /// Where the picture is, in the window's surface coordinates; `None`
+    /// while it is off screen.
+    placed: Option<(i32, i32, i32, i32)>,
+}
+
+impl Presenter {
+    fn new(
+        display: usize,
+        parent: usize,
+        exported: &[Exported],
+        pool: u64,
+    ) -> Result<Self, String> {
+        // SAFETY: the window's display outlives the window, and so this
+        // connection, which ends with the layer before the window goes.
+        let backend = unsafe { Backend::from_foreign_display(display as *mut _) };
+        let connection = Connection::from_backend(backend);
+        // SAFETY: `parent` is the window's live `wl_surface`.
+        let parent_id =
+            unsafe { ObjectId::from_ptr(wl_surface::WlSurface::interface(), parent as *mut _) }
+                .map_err(|_| "the window's surface is not a wl_surface".to_owned())?;
+        let parent = wl_surface::WlSurface::from_id(&connection, parent_id)
+            .map_err(|_| "the window's surface is gone".to_owned())?;
+
+        let (globals, queue) = registry_queue_init::<State>(&connection)
+            .map_err(|e| format!("could not list the compositor's globals: {e}"))?;
+        let handle = queue.handle();
+        let missing = |what: &'static str| move |e| format!("the compositor lacks {what}: {e}");
+        let compositor: wl_compositor::WlCompositor = globals
+            .bind(&handle, 1..=4, ())
+            .map_err(missing("wl_compositor"))?;
+        let subcompositor: wl_subcompositor::WlSubcompositor = globals
+            .bind(&handle, 1..=1, ())
+            .map_err(missing("wl_subcompositor"))?;
+        // Version 2 has `create_immed`.
+        let dmabuf: zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1 = globals
+            .bind(&handle, 2..=3, ())
+            .map_err(missing("zwp_linux_dmabuf_v1"))?;
+        let viewporter: wp_viewporter::WpViewporter = globals
+            .bind(&handle, 1..=1, ())
+            .map_err(missing("wp_viewporter"))?;
+
+        let surface = compositor.create_surface(&handle, ());
+        let subsurface = subcompositor.get_subsurface(&surface, &parent, &handle, ());
+        // Beneath the window, which shows it through its hole; and on its
+        // own clock, not the window's.
+        subsurface.place_below(&parent);
+        subsurface.set_desync();
+        let viewport = viewporter.get_viewport(&surface, &handle, ());
+        // Input goes to the window: the subsurface takes none.
+        let region = compositor.create_region(&handle, ());
+        surface.set_input_region(Some(&region));
+        region.destroy();
+
+        let mut buffers = Vec::with_capacity(exported.len());
+        for (slot, picture) in exported.iter().enumerate() {
+            let params = dmabuf.create_params(&handle, ());
+            for (plane, &(object, offset, pitch)) in picture.planes.iter().enumerate() {
+                let (fd, modifier) = picture
+                    .objects
+                    .get(object)
+                    .ok_or("a shared surface names a buffer it does not have")?;
+                params.add(
+                    fd.as_fd(),
+                    plane as u32,
+                    offset,
+                    pitch,
+                    (modifier >> 32) as u32,
+                    *modifier as u32,
+                );
+            }
+            buffers.push(params.create_immed(
+                picture.width as i32,
+                picture.height as i32,
+                picture.fourcc,
+                zwp_linux_buffer_params_v1::Flags::empty(),
+                &handle,
+                slot,
+            ));
+            params.destroy();
+        }
+        let mut presenter = Self {
+            connection,
+            queue,
+            state: State::default(),
+            surface,
+            subsurface,
+            viewport,
+            buffers,
+            placed: None,
+        };
+        // A refused buffer is a protocol error, which ends the connection:
+        // find out now rather than at the first frame.
+        presenter
+            .queue
+            .roundtrip(&mut presenter.state)
+            .map_err(|e| format!("the compositor refused the video buffers: {e}"))?;
+        log::info!(
+            "video layer: Wayland subsurface, {} buffers (pool {pool})",
+            exported.len()
+        );
+        Ok(presenter)
+    }
+
+    /// Reads what the compositor sent without waiting for it.
+    fn dispatch(&mut self) -> Result<(), String> {
+        self.queue
+            .flush()
+            .map_err(|e| format!("the compositor connection failed: {e}"))?;
+        if let Some(guard) = self.queue.prepare_read() {
+            // Nothing to read is not an error; libwayland does not block.
+            let _ = guard.read();
+        }
+        self.queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| format!("the compositor connection failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Moves the subsurface to the picture's place inside the widget,
+    /// letterboxed, or takes it off screen.
+    fn place(&mut self, placement: Option<Placement>, picture: (u32, u32)) {
+        let place = placement.map(|placement| {
+            let [x, y, width, height] = placement.rect.map(|v| v / placement.scale.max(0.1));
+            let aspect = picture.0 as f32 / picture.1.max(1) as f32;
+            let (w, h) = if width / height.max(1.0) > aspect {
+                (height * aspect, height)
+            } else {
+                (width, width / aspect.max(0.01))
+            };
+            (
+                (x + (width - w) / 2.0).round() as i32,
+                (y + (height - h) / 2.0).round() as i32,
+                (w.round() as i32).max(1),
+                (h.round() as i32).max(1),
+            )
+        });
+        if place == self.placed {
+            return;
+        }
+        match place {
+            // The position is the parent's state: it moves with the
+            // window's next commit, which follows the redraw that moved the
+            // widget.
+            Some((x, y, w, h)) => {
+                self.subsurface.set_position(x, y);
+                self.viewport.set_destination(w, h);
+            }
+            None => {
+                self.surface.attach(None, 0, 0);
+                self.surface.commit();
+            }
+        }
+        self.placed = place;
+    }
+
+    /// Shows the buffer of slot `index`.
+    fn show(&mut self, index: usize) {
+        let Some(buffer) = self.buffers.get(index) else {
+            return;
+        };
+        self.surface.attach(Some(buffer), 0, 0);
+        self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        self.surface.commit();
+    }
+
+    /// Shows frames as the clock reaches them, until told to stop.
+    fn run(
+        mut self,
+        pool: &Arc<Pool>,
+        shared: &Weak<Shared>,
+        stop: &AtomicBool,
+        picture: (u32, u32),
+    ) {
+        if let Err(error) = self.present_frames(pool, shared, stop, picture) {
+            log::warn!("video layer: {error}");
+            if let Some(shared) = shared.upgrade() {
+                shared.layer_active.store(false, Ordering::Release);
+                shared.layer_failed.store(true, Ordering::Release);
+            }
+        }
+        self.surface.attach(None, 0, 0);
+        self.surface.commit();
+        for buffer in &self.buffers {
+            buffer.destroy();
+        }
+        self.viewport.destroy();
+        self.subsurface.destroy();
+        self.surface.destroy();
+        let _ = self.connection.flush();
+    }
+
+    fn present_frames(
+        &mut self,
+        pool: &Arc<Pool>,
+        shared: &Weak<Shared>,
+        stop: &AtomicBool,
+        picture: (u32, u32),
+    ) -> Result<(), String> {
+        let mut last_frame = 0;
+        // Frames whose buffers the compositor may still read, with their
+        // slots: a slot goes back to the decoder only once its buffer is
+        // released (and the pool has rested it).
+        let mut held: VecDeque<(usize, Arc<VideoFrame>)> = VecDeque::new();
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let Some(shared) = shared.upgrade() else {
+                return Ok(());
+            };
+            if shared.interrupted() {
+                return Ok(());
+            }
+            self.dispatch()?;
+            for slot in self.state.released.drain(..) {
+                // The newest frame stays held until a newer one replaces it.
+                if held.len() > 1 {
+                    if let Some(at) = held.iter().position(|(held, _)| *held == slot) {
+                        if at + 1 < held.len() {
+                            held.remove(at);
+                        }
+                    }
+                }
+            }
+
+            let placed = *shared.placement.lock().unwrap_or_else(|e| e.into_inner());
+            let visible = placed.filter(|placed| placed.at.elapsed() < STALE);
+            let was_shown = self.placed.is_some();
+            self.place(visible, picture);
+            let redraw = self.placed.is_some() && !was_shown;
+
+            if let Some(frame) = shared.present() {
+                let fresh = frame.id != last_frame;
+                if let Some(slot) = frame.gpu.as_ref().filter(|s| s.pool.id == pool.id) {
+                    if self.placed.is_some() && (fresh || redraw) {
+                        self.show(slot.index);
+                        held.push_back((slot.index, frame.clone()));
+                        // Should the compositor never release, the decoder
+                        // must still get its slots back.
+                        while held.len() > pool.slots() / 2 {
+                            held.pop_front();
+                        }
+                    }
+                }
+                last_frame = frame.id;
+            }
+            self.queue
+                .flush()
+                .map_err(|e| format!("the compositor connection failed: {e}"))?;
+
+            let wait = match shared.next_due() {
+                Some(due) => due.min(Duration::from_millis(20)),
+                None => Duration::from_millis(10),
+            };
+            drop(shared);
+            std::thread::sleep(wait);
+        }
+    }
+}

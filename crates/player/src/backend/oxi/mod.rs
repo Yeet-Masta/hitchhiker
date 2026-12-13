@@ -22,6 +22,8 @@
 mod audio;
 #[cfg(windows)]
 mod layer;
+#[cfg(target_os = "linux")]
+mod layer_wayland;
 mod shared;
 mod stretch;
 mod surface;

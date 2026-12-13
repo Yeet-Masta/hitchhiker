@@ -17,6 +17,7 @@ pub struct Compositor {
     settings: Settings,
     /// hitchhiker: the window drawn into a DirectComposition visual (see
     /// `composition`), as its `HWND`.
+    #[cfg_attr(not(windows), allow(dead_code))]
     composed: Option<isize>,
 }
 
@@ -72,6 +73,7 @@ impl Compositor {
                         };
                         let result = Self::request_with(
                             composed,
+                            true,
                             |instance| {
                                 // SAFETY: `visual` is the live UI visual
                                 // the composition tree keeps.
@@ -112,8 +114,18 @@ impl Compositor {
             }
         }
 
-        Self::request_with(
+        // On Wayland, premultiplied alpha lets a subsurface beneath the
+        // window show through (see `composition`).
+        #[cfg(target_os = "linux")]
+        let wayland = super::composition::wanted()
+            .then(|| compatible_window.as_ref().and_then(super::composition::wayland_of))
+            .flatten();
+        #[cfg(not(target_os = "linux"))]
+        let wayland: Option<(usize, usize)> = None;
+
+        let compositor = Self::request_with(
             settings,
+            wayland.is_some(),
             move |instance| {
                 compatible_window
                     .and_then(|window| instance.create_surface(window).ok())
@@ -121,11 +133,25 @@ impl Compositor {
             shell,
             None,
         )
-        .await
+        .await?;
+        #[cfg(target_os = "linux")]
+        if let Some(handles) = wayland {
+            if compositor.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied {
+                super::composition::publish_wayland(handles);
+            } else {
+                log::warn!(
+                    "the window cannot be drawn with premultiplied alpha ({:?})",
+                    compositor.alpha_mode
+                );
+            }
+        }
+        let _ = wayland;
+        Ok(compositor)
     }
 
     async fn request_with(
         settings: Settings,
+        premultiply: bool,
         make_surface: impl FnOnce(&wgpu::Instance) -> Option<wgpu::Surface<'static>>,
         shell: Shell,
         composed: Option<isize>,
@@ -201,7 +227,7 @@ impl Compositor {
 
                 log::info!("Available alpha modes: {alpha_modes:#?}");
 
-                let preferred_alpha = if composed.is_some()
+                let preferred_alpha = if (composed.is_some() || premultiply)
                     && alpha_modes
                         .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
                 {
@@ -404,6 +430,7 @@ impl graphics::Compositor for Compositor {
 
         let mut surface = match visual {
             // SAFETY: the composition tree keeps the visual alive.
+            #[cfg(windows)]
             #[allow(unsafe_code)]
             Some(visual) => unsafe {
                 self.instance
@@ -412,7 +439,7 @@ impl graphics::Compositor for Compositor {
                     )
                     .expect("Create surface")
             },
-            None => self
+            _ => self
                 .instance
                 .create_surface(window)
                 .expect("Create surface"),
