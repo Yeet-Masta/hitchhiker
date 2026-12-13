@@ -36,7 +36,9 @@ use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_region, wl_registry, wl_subcompositor, wl_subsurface, wl_surface,
 };
-use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_client::{
+    delegate_noop, event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
 };
@@ -154,6 +156,10 @@ impl Feeder {
 /// What the layer thread's event queue hears.
 #[derive(Default)]
 struct State {
+    /// The surfaces as buffers, by slot, as the compositor made them.
+    made: Vec<Option<wl_buffer::WlBuffer>>,
+    /// The compositor refused one of them.
+    refused: bool,
     /// Buffers (by slot) the compositor has let go of since last asked.
     released: Vec<usize>,
 }
@@ -170,19 +176,52 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     }
 }
 
-impl Dispatch<wl_buffer::WlBuffer, usize> for State {
+impl Dispatch<wl_buffer::WlBuffer, ()> for State {
     fn event(
         state: &mut Self,
-        _: &wl_buffer::WlBuffer,
+        buffer: &wl_buffer::WlBuffer,
         event: wl_buffer::Event,
-        slot: &usize,
+        _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_buffer::Event::Release = event {
-            state.released.push(*slot);
+            if let Some(slot) = state
+                .made
+                .iter()
+                .position(|made| made.as_ref() == Some(buffer))
+            {
+                state.released.push(slot);
+            }
         }
     }
+}
+
+/// The answer to `create`: a buffer for the slot, or a refusal.
+impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, usize> for State {
+    fn event(
+        state: &mut Self,
+        params: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+        event: zwp_linux_buffer_params_v1::Event,
+        slot: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_linux_buffer_params_v1::Event::Created { buffer } => {
+                if let Some(made) = state.made.get_mut(*slot) {
+                    *made = Some(buffer);
+                }
+            }
+            zwp_linux_buffer_params_v1::Event::Failed => state.refused = true,
+            _ => {}
+        }
+        params.destroy();
+    }
+
+    event_created_child!(State, zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, [
+        zwp_linux_buffer_params_v1::EVT_CREATED_OPCODE => (wl_buffer::WlBuffer, ()),
+    ]);
 }
 
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
@@ -191,7 +230,6 @@ delegate_noop!(State: ignore wl_surface::WlSurface);
 delegate_noop!(State: ignore wl_region::WlRegion);
 delegate_noop!(State: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(State: ignore zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1);
-delegate_noop!(State: ignore zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1);
 delegate_noop!(State: ignore wp_viewporter::WpViewporter);
 delegate_noop!(State: ignore wp_viewport::WpViewport);
 
@@ -203,8 +241,8 @@ struct Presenter {
     surface: wl_surface::WlSurface,
     subsurface: wl_subsurface::WlSubsurface,
     viewport: wp_viewport::WpViewport,
-    /// One per slot.
-    buffers: Vec<wl_buffer::WlBuffer>,
+    /// `wl_surface` version 4 has `damage_buffer`.
+    damage_buffer: bool,
     /// Where the picture is, in the window's surface coordinates; `None`
     /// while it is off screen.
     placed: Option<(i32, i32, i32, i32)>,
@@ -228,7 +266,7 @@ impl Presenter {
         let parent = wl_surface::WlSurface::from_id(&connection, parent_id)
             .map_err(|_| "the window's surface is gone".to_owned())?;
 
-        let (globals, queue) = registry_queue_init::<State>(&connection)
+        let (globals, mut queue) = registry_queue_init::<State>(&connection)
             .map_err(|e| format!("could not list the compositor's globals: {e}"))?;
         let handle = queue.handle();
         let missing = |what: &'static str| move |e| format!("the compositor lacks {what}: {e}");
@@ -238,7 +276,7 @@ impl Presenter {
         let subcompositor: wl_subcompositor::WlSubcompositor = globals
             .bind(&handle, 1..=1, ())
             .map_err(missing("wl_subcompositor"))?;
-        // Version 2 has `create_immed`.
+        // Version 2 lets every plane have its own buffer and modifier.
         let dmabuf: zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1 = globals
             .bind(&handle, 2..=3, ())
             .map_err(missing("zwp_linux_dmabuf_v1"))?;
@@ -246,21 +284,15 @@ impl Presenter {
             .bind(&handle, 1..=1, ())
             .map_err(missing("wp_viewporter"))?;
 
-        let surface = compositor.create_surface(&handle, ());
-        let subsurface = subcompositor.get_subsurface(&surface, &parent, &handle, ());
-        // Beneath the window, which shows it through its hole; and on its
-        // own clock, not the window's.
-        subsurface.place_below(&parent);
-        subsurface.set_desync();
-        let viewport = viewporter.get_viewport(&surface, &handle, ());
-        // Input goes to the window: the subsurface takes none.
-        let region = compositor.create_region(&handle, ());
-        surface.set_input_region(Some(&region));
-        region.destroy();
-
-        let mut buffers = Vec::with_capacity(exported.len());
+        // Each surface as a buffer, before anything shows. `create`, not
+        // `create_immed`: a refusal is then an event rather than a protocol
+        // error, which would end the window's connection too (this is it).
+        let mut state = State {
+            made: vec![None; exported.len()],
+            ..State::default()
+        };
         for (slot, picture) in exported.iter().enumerate() {
-            let params = dmabuf.create_params(&handle, ());
+            let params = dmabuf.create_params(&handle, slot);
             for (plane, &(object, offset, pitch)) in picture.planes.iter().enumerate() {
                 let (fd, modifier) = picture
                     .objects
@@ -275,32 +307,56 @@ impl Presenter {
                     *modifier as u32,
                 );
             }
-            buffers.push(params.create_immed(
+            params.create(
                 picture.width as i32,
                 picture.height as i32,
                 picture.fourcc,
                 zwp_linux_buffer_params_v1::Flags::empty(),
-                &handle,
-                slot,
-            ));
-            params.destroy();
+            );
         }
-        let mut presenter = Self {
+        queue
+            .roundtrip(&mut state)
+            .map_err(|e| format!("the compositor connection failed: {e}"))?;
+        if state.refused || state.made.iter().any(Option::is_none) {
+            for buffer in state.made.iter().flatten() {
+                buffer.destroy();
+            }
+            let _ = connection.flush();
+            let format = exported
+                .first()
+                .map(|picture| String::from_utf8_lossy(&picture.fourcc.to_le_bytes()).into_owned())
+                .unwrap_or_default();
+            return Err(format!(
+                "the compositor refused the video buffers ({format})"
+            ));
+        }
+
+        let surface = compositor.create_surface(&handle, ());
+        let subsurface = subcompositor.get_subsurface(&surface, &parent, &handle, ());
+        // Beneath the window, which shows it through its hole; and on its
+        // own clock, not the window's.
+        subsurface.place_below(&parent);
+        subsurface.set_desync();
+        let viewport = viewporter.get_viewport(&surface, &handle, ());
+        // Input goes to the window: the subsurface takes none.
+        let region = compositor.create_region(&handle, ());
+        surface.set_input_region(Some(&region));
+        region.destroy();
+
+        let presenter = Self {
             connection,
             queue,
-            state: State::default(),
+            state,
             surface,
             subsurface,
             viewport,
-            buffers,
+            damage_buffer: compositor.version() >= 4,
             placed: None,
         };
-        // A refused buffer is a protocol error, which ends the connection:
-        // find out now rather than at the first frame.
         presenter
             .queue
-            .roundtrip(&mut presenter.state)
-            .map_err(|e| format!("the compositor refused the video buffers: {e}"))?;
+            .flush()
+            .map_err(|e| format!("the compositor connection failed: {e}"))?;
         log::info!(
             "video layer: Wayland subsurface, {} buffers (pool {pool})",
             exported.len()
@@ -362,11 +418,15 @@ impl Presenter {
 
     /// Shows the buffer of slot `index`.
     fn show(&mut self, index: usize) {
-        let Some(buffer) = self.buffers.get(index) else {
+        let Some(Some(buffer)) = self.state.made.get(index) else {
             return;
         };
         self.surface.attach(Some(buffer), 0, 0);
-        self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        if self.damage_buffer {
+            self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        } else {
+            self.surface.damage(0, 0, i32::MAX, i32::MAX);
+        }
         self.surface.commit();
     }
 
@@ -387,7 +447,7 @@ impl Presenter {
         }
         self.surface.attach(None, 0, 0);
         self.surface.commit();
-        for buffer in &self.buffers {
+        for buffer in self.state.made.iter().flatten() {
             buffer.destroy();
         }
         self.viewport.destroy();

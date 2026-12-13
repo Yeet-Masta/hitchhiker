@@ -122,6 +122,8 @@ fn main() -> iced::Result {
         maximized: start_maximized,
         // Closing first saves the watch progress and settings.
         exit_on_close_request: false,
+        // See there: on Wayland the video layer shows through the window.
+        transparent: hh_player::transparent_window(),
         icon: iced::window::icon::from_file_data(include_bytes!("../../../assets/icon-256.png"), None)
             .map_err(|e| log::warn!("no window icon: {e}"))
             .ok(),

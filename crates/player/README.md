@@ -174,7 +174,9 @@ With NVIDIA cards the decoder then uses Direct3D 11 too, since CUDA frames
 cannot go to the layer. Measured with 1080p60 VP9 on a laptop (Intel Arc
 drawing, Task Manager's 3D figure for the process): the example player went
 from 12.3% to 7.0%, the app from 17.4% to 7.4%, the app drawing on the NVIDIA
-card from 82.6% to 7.5%, and fullscreen to about 1%.
+card from 82.6% to 7.5%, and fullscreen to about 1%. Colours on the layer
+match the window's to the pixel for BT.709 and BT.601, limited and full
+range, 8- and 10-bit (solid-colour test clips, screenshots compared).
 
 Anything that fails falls back: no visual, and the window is drawn with
 Vulkan as before; no layer for a stream, and the picture is drawn in the
@@ -196,15 +198,23 @@ been run on a real Wayland session. `HH_LAYER=1` asks for it.
    zero-copy path does into the renderer's buffers.
 3. Each surface is exported once as dma-bufs (`vaExportSurfaceHandle`) and
    handed to the compositor through `zwp_linux_dmabuf_v1` as a `wl_buffer`.
-4. A layer thread, on its own connection to the window's display, attaches
-   the buffer of the frame due to a desynchronised subsurface placed below
-   the window, and lets `wp_viewporter` scale it to the widget. The window
-   leaves the same transparent hole as on Windows. A slot goes back to the
-   decoder once the compositor releases its buffer.
+4. A layer thread, on its own queue on the window's display, attaches the
+   buffer of the frame due to a desynchronised subsurface placed below the
+   window, and lets `wp_viewporter` scale it to the widget. The window
+   leaves the same transparent hole as on Windows, and is opened
+   transparent (`transparent_window`): an opaque one would mark its whole
+   surface opaque, and the compositor could skip drawing the layer. A slot
+   goes back to the decoder once the compositor releases its buffer.
+
+The buffers are made with `create`, not `create_immed`, and before the
+subsurface exists: the connection is the window's, and a protocol error
+would close the window rather than fall back.
 
 The compositor needs `wl_subcompositor`, `wp_viewporter` and
 `zwp_linux_dmabuf_v1` version 2 or later; without them, or with any failure,
-the picture is drawn in the window as before.
+the picture is drawn in the window as before. WSL cannot try it: WSLg's
+compositor offers no `zwp_linux_dmabuf_v1`, and Mesa's d3d12 VA-API driver
+does not start there.
 
 ### What the fork changes
 
@@ -245,5 +255,4 @@ Against upstream `e45ca79`, on branch `player`:
 
 - No switching between manifest variants while playing.
 - A source with no audio device falls back to a wall clock without sound.
-- The Wayland layer has not been run (see above). On Windows the layer's
-  colour conversion for BT.601 and full-range video is written but unchecked.
+- The Wayland layer has not been run (see above).

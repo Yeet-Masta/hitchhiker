@@ -352,6 +352,14 @@ pub fn prefer_video_layer() {
     }
 }
 
+/// Whether the window should be opened transparent (`window::Settings::
+/// transparent`) for the video layer. On Wayland an opaque window marks its
+/// whole surface opaque, and the compositor may then skip drawing the layer
+/// beneath it. The window's own content stays opaque around the video.
+pub fn transparent_window() -> bool {
+    cfg!(all(target_os = "linux", feature = "oxivideo")) && layer_requested()
+}
+
 /// Environment variable naming the backend to use when several are built
 /// in: `oxivideo` or `gstreamer`.
 pub const BACKEND_ENV: &str = "HH_PLAYER";

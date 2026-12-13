@@ -53,6 +53,10 @@ fn main() -> iced::Result {
     iced::application(App::new, App::update, App::view)
         .title("hh-player: play_url")
         .subscription(App::subscription)
+        .window(iced::window::Settings {
+            transparent: hh_player::transparent_window(),
+            ..iced::window::Settings::default()
+        })
         .run()
 }
 
