@@ -48,6 +48,10 @@ use super::zerocopy::Pool;
 /// (scrolled away, another page, the window minimised): stop presenting.
 /// The app redraws at least four times a second while a video plays.
 const STALE: Duration = Duration::from_millis(1500);
+/// The same while paused, when the app redraws only once a second: 1.5 s
+/// was half a second of slack, and a slower redraw took a paused picture off
+/// screen, leaving a black hole in the window until the next one.
+const STALE_PAUSED: Duration = Duration::from_millis(2500);
 
 /// The pool whose layer the video visual shows. A new video's layer can
 /// come up while the last one's is still closing; that one must not take the
@@ -232,8 +236,11 @@ impl Feeder {
                 return Err(error);
             }
             Err(_) => {
+                // The thread may be stuck in what timed out: waiting for it
+                // would hang this (decode) thread with it. It sees `stop`
+                // and ends by itself if it ever gets going.
                 stop.store(true, Ordering::Release);
-                let _ = thread.join();
+                drop(thread);
                 return Err("the layer did not start".to_owned());
             }
         }
@@ -707,8 +714,9 @@ impl Presenter {
 
             // Follow the widget, and leave the screen while it is not drawn.
             let placed = *shared.placement.lock().unwrap_or_else(|e| e.into_inner());
+            let stale = if shared.paused.load(Ordering::Relaxed) { STALE_PAUSED } else { STALE };
             let visible = placed
-                .filter(|placed| placed.at.elapsed() < STALE)
+                .filter(|placed| placed.at.elapsed() < stale)
                 .map(|placed| placed.rect);
             let mut redraw = false;
             if visible != self.placement {

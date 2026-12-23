@@ -189,11 +189,22 @@ impl super::Swapchain {
 
         // An image acquired but never handed out may still have its fence
         // pending; it must not be destroyed while the driver can signal it.
+        // If it still has not signalled (the display is asleep), the driver
+        // may yet signal it, and the acquire semaphore with it: destroying
+        // either then is undefined behaviour (a crash or a lost device on
+        // waking). They are left alive instead, a few handles per
+        // reconfigure while the screen sleeps.
+        let mut still_pending = false;
         if self.pending_acquire.take().is_some() {
-            let _ = unsafe { device.wait_for_fences(&[self.fence], false, 1_000_000_000) };
+            let waited = unsafe { device.wait_for_fences(&[self.fence], false, 1_000_000_000) };
+            still_pending = waited.is_err();
         }
 
-        unsafe { device.destroy_fence(self.fence, None) }
+        if still_pending {
+            log::warn!("swapchain released while an image acquire is still pending; leaking its fence and semaphores");
+        } else {
+            unsafe { device.destroy_fence(self.fence, None) }
+        }
 
         // We cannot take this by value, as the function returns `self`.
         for semaphore in self.acquire_semaphores.drain(..) {
@@ -202,7 +213,9 @@ impl super::Swapchain {
             );
             let mutex_removed = arc_removed.into_inner();
 
-            unsafe { mutex_removed.destroy(device) };
+            if !still_pending {
+                unsafe { mutex_removed.destroy(device) };
+            }
         }
 
         for semaphore in self.present_semaphores.drain(..) {

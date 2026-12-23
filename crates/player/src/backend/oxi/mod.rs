@@ -30,7 +30,7 @@ mod surface;
 mod worker;
 mod zerocopy;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -50,6 +50,10 @@ const DEFAULT_MANIFEST_HEIGHT: u32 = 1080;
 const REPORT_INTERVAL: Duration = Duration::from_secs(5);
 /// A stall shorter than this is not worth a spinner.
 const STALL_THRESHOLD: Duration = Duration::from_millis(400);
+/// How long Buffering lasts before what it waits for goes in the log.
+const STALL_LOG_AFTER: Duration = Duration::from_secs(5);
+/// How often to try for a sound device after the one in use stopped.
+const AUDIO_RETRY: Duration = Duration::from_secs(1);
 
 static NEXT_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -63,15 +67,24 @@ pub struct OxiVideoBackend {
     volume: f64,
     muted: bool,
     speed: f64,
+    /// Where a session that failed had got to. The application asks for the
+    /// position after the failure, to open the next stream there; with the
+    /// session gone it read 0:00 and the video started over.
+    failed_at: Option<Duration>,
 }
 
 /// Everything belonging to one loaded source.
 struct Session {
     shared: Arc<Shared>,
     commands: Vec<Sender<Command>>,
+    /// One for each worker: makes a worker waiting on the network take a
+    /// command at once.
+    wakes: Vec<Arc<AtomicBool>>,
     status: Receiver<Status>,
     /// Keeps the sound card stream alive.
-    _audio: Option<audio::Output>,
+    audio: Option<audio::Output>,
+    /// When a sound device was last tried for, after the one in use stopped.
+    audio_retry: Instant,
     /// Workers that have not reported `Opened` yet.
     opening: usize,
     loaded: bool,
@@ -79,6 +92,11 @@ struct Session {
     duration: Option<Duration>,
     size: Option<(u32, u32)>,
     stalled_since: Option<Instant>,
+    /// Whether the current stall was written to the log.
+    stall_logged: bool,
+    /// When the source was loaded, for the log when its first picture is
+    /// slow to come.
+    loaded_at: Instant,
     last_report: Instant,
 }
 
@@ -99,6 +117,7 @@ impl OxiVideoBackend {
             volume: 1.0,
             muted: false,
             speed: 1.0,
+            failed_at: None,
         }
     }
 
@@ -119,6 +138,7 @@ impl OxiVideoBackend {
 
     fn fail(&mut self, message: String, events: &mut Vec<PlayerEvent>) {
         log::warn!("oxivideo backend: {message}");
+        self.failed_at = self.session.as_ref().map(|_| self.position());
         self.session = None;
         events.push(PlayerEvent::Error(message.clone()));
         self.set_state(PlaybackState::Failed(message), events);
@@ -178,6 +198,7 @@ impl VideoBackend for OxiVideoBackend {
         }
 
         self.session = None;
+        self.failed_at = None;
 
         // Without a sound card the video still plays, on a wall clock.
         let device = audio::Device::open_default()
@@ -210,6 +231,7 @@ impl VideoBackend for OxiVideoBackend {
             video: true,
             audio: with_audio && audio_url.is_none(),
             max_height,
+            wake: Arc::default(),
         }];
         if let Some(url) = audio_url.filter(|_| with_audio) {
             inputs.push(Input {
@@ -217,11 +239,13 @@ impl VideoBackend for OxiVideoBackend {
                 video: false,
                 audio: true,
                 max_height: None,
+                wake: Arc::default(),
             });
         }
 
         let (status_tx, status) = mpsc::channel();
         let opening = inputs.len();
+        let wakes = inputs.iter().map(|input| input.wake.clone()).collect();
         // A start position is the workers' first command, taken before they
         // decode anything: the first picture is from there, not the start.
         let start_us = start.as_micros() as i64;
@@ -244,14 +268,18 @@ impl VideoBackend for OxiVideoBackend {
         self.session = Some(Session {
             shared,
             commands,
+            wakes,
             status,
-            _audio: audio,
+            audio,
+            audio_retry: Instant::now(),
             opening,
             loaded: false,
             want_play: true,
             duration: None,
             size: None,
             stalled_since: None,
+            stall_logged: false,
+            loaded_at: Instant::now(),
             last_report: Instant::now(),
         });
         self.state = PlaybackState::Loading;
@@ -260,6 +288,7 @@ impl VideoBackend for OxiVideoBackend {
 
     fn unload(&mut self) {
         self.session = None;
+        self.failed_at = None;
         self.state = PlaybackState::Idle;
     }
 
@@ -295,12 +324,16 @@ impl VideoBackend for OxiVideoBackend {
     }
 
     fn seek(&mut self, position: Duration) -> Result<(), PlayerError> {
-        let Some(session) = self.session.as_mut().filter(|s| s.loaded) else {
+        // Also while the first picture is still coming: the workers take
+        // seeks at any time, and a start that stalled could not be left any
+        // other way than by opening the video again.
+        let Some(session) = self.session.as_mut() else {
             return Err(PlayerError::NotLoaded);
         };
         let position = session.duration.map_or(position, |d| position.min(d));
         let position_us = position.as_micros() as i64;
 
+        log::info!("seek to {:.1} s", position_us as f64 / 1e6);
         let serial = session.shared.begin_seek(position_us);
         for commands in &session.commands {
             // A worker that is gone has already reported why.
@@ -308,6 +341,9 @@ impl VideoBackend for OxiVideoBackend {
                 position_us,
                 serial,
             });
+        }
+        for wake in &session.wakes {
+            wake.store(true, Ordering::Release);
         }
         session.shared.wake_workers();
         session.stalled_since = None;
@@ -355,7 +391,7 @@ impl VideoBackend for OxiVideoBackend {
 
     fn position(&self) -> Duration {
         let Some(session) = &self.session else {
-            return Duration::ZERO;
+            return self.failed_at.unwrap_or(Duration::ZERO);
         };
         if self.state == PlaybackState::Ended {
             if let Some(duration) = session.duration {
@@ -433,8 +469,19 @@ impl VideoBackend for OxiVideoBackend {
         }
 
         if !session.loaded {
+            if session.loaded_at.elapsed() >= STALL_LOG_AFTER
+                && !std::mem::replace(&mut session.stall_logged, true)
+            {
+                log::warn!(
+                    "no picture {:.1?} after loading ({} inputs still opening): {}",
+                    session.loaded_at.elapsed(),
+                    session.opening,
+                    session.shared.describe_wait()
+                );
+            }
             if session.opening == 0 && session.shared.video_ready() {
                 session.loaded = true;
+                session.stall_logged = false;
                 events.push(PlayerEvent::Loaded {
                     duration: session.duration,
                 });
@@ -452,6 +499,13 @@ impl VideoBackend for OxiVideoBackend {
             self.state,
             PlaybackState::Playing | PlaybackState::Buffering
         ) {
+            if session.shared.audio_lost.load(Ordering::Acquire)
+                && session.shared.has_audio.load(Ordering::Relaxed)
+                && session.audio_retry.elapsed() >= AUDIO_RETRY
+            {
+                session.audio_retry = Instant::now();
+                reopen_audio(session);
+            }
             // The surface advances the frame queue when it is drawn. Scrolled
             // out of view it is not drawn, and a full queue would stall the
             // decoder and, with it, the sound: advance it from here as well.
@@ -476,9 +530,13 @@ impl VideoBackend for OxiVideoBackend {
 
             let state = if session.shared.clock().is_running() {
                 session.stalled_since = None;
+                session.stall_logged = false;
                 PlaybackState::Playing
             } else {
                 let since = *session.stalled_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= STALL_LOG_AFTER && !std::mem::replace(&mut session.stall_logged, true) {
+                    log::warn!("buffering for {:.1?}: {}", since.elapsed(), session.shared.describe_wait());
+                }
                 if since.elapsed() >= STALL_THRESHOLD {
                     PlaybackState::Buffering
                 } else {
@@ -488,5 +546,41 @@ impl VideoBackend for OxiVideoBackend {
             self.set_state(state, &mut events);
         }
         events
+    }
+}
+
+/// Opens the default sound device again after the one in use stopped. The
+/// workers convert sound to the format the session started with, so a
+/// device that wants another one waits for the next video.
+fn reopen_audio(session: &mut Session) {
+    // The stopped stream is dropped first: some hosts hold the device until
+    // its stream is closed.
+    session.audio = None;
+    let shared = &session.shared;
+    let device = match audio::Device::open_default() {
+        Ok(device) => device,
+        Err(e) => {
+            log::debug!("no sound device yet: {e}");
+            return;
+        }
+    };
+    if device.sample_rate() != shared.sample_rate || device.channels() != shared.channels {
+        log::debug!(
+            "the sound device wants {} Hz, {} channels; this video plays on without sound",
+            device.sample_rate(),
+            device.channels()
+        );
+        return;
+    }
+    shared.audio_found();
+    match device.start(shared.clone()) {
+        Ok(output) => {
+            log::info!("sound is back on the default output device");
+            session.audio = Some(output);
+        }
+        Err(e) => {
+            log::debug!("the sound device did not start: {e}");
+            shared.lose_audio();
+        }
     }
 }

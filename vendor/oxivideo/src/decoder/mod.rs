@@ -33,6 +33,13 @@ pub struct DecoderOptions {
     /// microseconds) up to which the input is in memory, `i64::MAX` once the
     /// whole rest of it is.
     pub buffered_until_us: Option<std::sync::Arc<std::sync::atomic::AtomicI64>>,
+    /// With `read_ahead_bytes`: set to `true` from any thread to make a
+    /// `next_frame` that is waiting for data return
+    /// [`VideoProcessingError::Woken`], so that its caller can act on
+    /// something new (a seek, which may be within what is in memory)
+    /// instead of waiting for the network. The flag is cleared then; the
+    /// decoder carries on normally at its next call. FFmpeg backend only.
+    pub wake: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[enum_dispatch::enum_dispatch(DecoderBackend)]
