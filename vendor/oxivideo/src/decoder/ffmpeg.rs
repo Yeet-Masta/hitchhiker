@@ -322,19 +322,6 @@ impl DecoderInterface for FfmpegDecoder {
                 },
             };
             self.seek_abort.store(false, std::sync::atomic::Ordering::Relaxed);
-            if let Some(reader) = &self.reader {
-                let mut queue = reader.queue.lock();
-                queue.packets.clear();
-                queue.bytes = 0;
-                queue.history.clear();
-                queue.history_bytes = 0;
-                queue.end = None;
-                queue.seek_pending = false;
-                queue.last_us.clear();
-                queue.skip_through = None;
-                queue.until_us = timestamp_us;
-                reader.publish(&queue);
-            }
             // FFmpeg's HLS demuxer seeks to the segment holding the target,
             // then drops every packet before the first keyframe at or after
             // it. YouTube's segments hold one keyframe, at their start, so a
@@ -353,12 +340,39 @@ impl DecoderInterface for FfmpegDecoder {
                 };
                 unsafe { ffi::av_seek_frame(context.as_mut_ptr(), index as i32, position, ffi::AVSEEK_FLAG_BACKWARD) >= 0 }
             });
-            if !by_stream {
+            let seeked = if by_stream {
+                Ok(())
+            } else {
                 let position = timestamp_us.rescale((1, 1000000), rescale::TIME_BASE);
-                if let Err(e) = context.seek(position, ..position) {
-                    log::error!("Failed to seek {:?}", e);
-                    return Err(VideoProcessingError::from(e));
+                context.seek(position, ..position)
+            };
+            // The queue is emptied only once the input has moved. A seek
+            // that fails (a dropped connection, an expired URL, a live
+            // stream) leaves the input where it was, so what is buffered
+            // still follows on from the packet being decoded: keep it, and
+            // keep the decoders as they are.
+            if let Some(reader) = &self.reader {
+                let mut queue = reader.queue.lock();
+                queue.seek_pending = false;
+                if seeked.is_ok() {
+                    queue.packets.clear();
+                    queue.bytes = 0;
+                    queue.history.clear();
+                    queue.history_bytes = 0;
+                    queue.end = None;
+                    queue.last_us.clear();
+                    queue.skip_through = None;
+                    queue.until_us = timestamp_us;
                 }
+                reader.publish(&queue);
+            }
+            if let Err(e) = seeked {
+                log::error!("Failed to seek {:?}", e);
+                // The reader sleeps until told the seek is over, whatever
+                // its outcome. Left asleep, it never reads again and
+                // playback waits on Buffering for good.
+                if let Some(reader) = &self.reader { reader.changed.notify_all(); }
+                return Err(VideoProcessingError::from(e));
             }
         }
         if let Some(reader) = &self.reader { reader.changed.notify_all(); }
