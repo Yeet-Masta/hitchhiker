@@ -94,6 +94,9 @@ struct Session {
     stalled_since: Option<Instant>,
     /// Whether the current stall was written to the log.
     stall_logged: bool,
+    /// When the source was loaded, for the log when its first picture is
+    /// slow to come.
+    loaded_at: Instant,
     last_report: Instant,
 }
 
@@ -276,6 +279,7 @@ impl VideoBackend for OxiVideoBackend {
             size: None,
             stalled_since: None,
             stall_logged: false,
+            loaded_at: Instant::now(),
             last_report: Instant::now(),
         });
         self.state = PlaybackState::Loading;
@@ -326,6 +330,7 @@ impl VideoBackend for OxiVideoBackend {
         let position = session.duration.map_or(position, |d| position.min(d));
         let position_us = position.as_micros() as i64;
 
+        log::info!("seek to {:.1} s", position_us as f64 / 1e6);
         let serial = session.shared.begin_seek(position_us);
         for commands in &session.commands {
             // A worker that is gone has already reported why.
@@ -461,8 +466,19 @@ impl VideoBackend for OxiVideoBackend {
         }
 
         if !session.loaded {
+            if session.loaded_at.elapsed() >= STALL_LOG_AFTER
+                && !std::mem::replace(&mut session.stall_logged, true)
+            {
+                log::warn!(
+                    "no picture {:.1?} after loading ({} inputs still opening): {}",
+                    session.loaded_at.elapsed(),
+                    session.opening,
+                    session.shared.describe_wait()
+                );
+            }
             if session.opening == 0 && session.shared.video_ready() {
                 session.loaded = true;
+                session.stall_logged = false;
                 events.push(PlayerEvent::Loaded {
                     duration: session.duration,
                 });
