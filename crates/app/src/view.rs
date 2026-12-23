@@ -612,7 +612,7 @@ impl App {
         let grid = |videos: &[VideoSummary], top: f32| {
             let columns = self.grid_columns();
             let (first, last) = self.grid_band(videos.len(), top);
-            videos[first * columns..(last * columns).min(videos.len())]
+            grid_rows(videos, columns, first, last)
                 .iter()
                 .map(VideoSummary::thumbnail_url)
                 .collect::<Vec<_>>()
@@ -1110,7 +1110,7 @@ impl App {
         let (first, last) = self.grid_band(videos.len(), top);
 
         let mut grid = column![space().height(first as f32 * pitch)];
-        for chunk in videos[first * columns..(last * columns).min(videos.len())].chunks(columns) {
+        for chunk in grid_rows(videos, columns, first, last).chunks(columns) {
             let items = chunk.iter().map(|video| {
                 prefetch_on_hover(
                     lockup::grid(
@@ -2356,5 +2356,30 @@ fn format_bytes(bytes: u64) -> String {
         format!("{mb:.0} MB")
     } else {
         format!("{mb:.1} MB")
+    }
+}
+
+/// The videos of grid rows `first..last`, `columns` to a row. Rows past
+/// the end give nothing: the last row may be partial, and a band below it
+/// (a scroll position left from before a navigation or a resize) used to
+/// slice past the end of the list and panic.
+fn grid_rows<T>(videos: &[T], columns: usize, first: usize, last: usize) -> &[T] {
+    let start = first.saturating_mul(columns).min(videos.len());
+    let end = last.saturating_mul(columns).min(videos.len()).max(start);
+    &videos[start..end]
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::grid_rows;
+
+    #[test]
+    fn rows_past_a_partial_last_row_are_empty() {
+        let videos = [1, 2, 3, 4, 5];
+        assert_eq!(grid_rows(&videos, 3, 0, 1), &[1, 2, 3]);
+        assert_eq!(grid_rows(&videos, 3, 1, 2), &[4, 5]);
+        // The band below the grid: rows 2.. of a 2-row grid.
+        assert!(grid_rows(&videos, 3, 2, 2).is_empty());
+        assert!(grid_rows(&videos, 3, 2, 5).is_empty());
     }
 }
