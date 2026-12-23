@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -204,6 +204,9 @@ pub(super) struct Shared {
     /// side, so it runs on wall time and sound already played is dropped,
     /// until the backend has opened a device again.
     pub audio_lost: AtomicBool,
+    /// What the video worker (0) and the audio worker (1) are doing, one of
+    /// the `PHASE_` values: for the log when playback waits too long.
+    pub phases: [AtomicU8; 2],
     /// How far each kind's input is in memory, in microseconds (`i64::MAX`:
     /// to the end). Written by the decoders' read-ahead threads; a kind
     /// with no input of its own stays at `i64::MAX`.
@@ -246,6 +249,25 @@ struct SeekTiming {
     started: Instant,
 }
 
+pub(super) const PHASE_OPENING: u8 = 0;
+pub(super) const PHASE_READING: u8 = 1;
+pub(super) const PHASE_SEEKING: u8 = 2;
+pub(super) const PHASE_QUEUE_FULL: u8 = 3;
+pub(super) const PHASE_WAITING_FOR_SLOT: u8 = 4;
+pub(super) const PHASE_AT_END: u8 = 5;
+
+fn phase_name(phase: u8) -> &'static str {
+    match phase {
+        PHASE_OPENING => "opening",
+        PHASE_READING => "reading or decoding",
+        PHASE_SEEKING => "seeking",
+        PHASE_QUEUE_FULL => "waiting for queue space",
+        PHASE_WAITING_FOR_SLOT => "waiting for a GPU frame slot",
+        PHASE_AT_END => "at the end",
+        _ => "?",
+    }
+}
+
 /// A poisoned lock only means another thread panicked mid-update; the data
 /// is still the best we have, and playback state must stay reachable.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -269,6 +291,7 @@ impl Shared {
             video_eof: AtomicBool::new(false),
             audio_eof: AtomicBool::new(false),
             audio_lost: AtomicBool::new(false),
+            phases: [AtomicU8::new(PHASE_OPENING), AtomicU8::new(PHASE_OPENING)],
             video_buffered_us: Arc::new(AtomicI64::new(i64::MAX)),
             audio_buffered_us: Arc::new(AtomicI64::new(i64::MAX)),
             gpu: Mutex::default(),
@@ -343,6 +366,44 @@ impl Shared {
         let queue = lock(&self.video);
         let counts = |f: &Arc<VideoFrame>| f.serial == serial;
         queue.frames.iter().any(counts) || queue.current.as_ref().is_some_and(counts)
+    }
+
+    /// What playback is waiting for, for the log when it has been on
+    /// Buffering for a while.
+    pub fn describe_wait(&self) -> String {
+        let serial = self.serial();
+        let (frames, current, newest) = {
+            let queue = lock(&self.video);
+            let ours = queue.frames.iter().filter(|f| f.serial == serial).count();
+            let newest = queue.frames.back().map(|f| (f.serial, f.pts_us));
+            (format!("{ours} of {}", queue.frames.len()), queue.current.as_ref().map(|f| (f.serial, f.pts_us)), newest)
+        };
+        let (chunks, first_audio) = {
+            let queue = lock(&self.audio);
+            let first = queue.chunks.front().map(|c| (c.serial, c.pts_us));
+            (queue.chunks.len(), first)
+        };
+        let clock = self.clock();
+        format!(
+            "seek serial {serial}; workers {} / {}; video worker at serial {} (eof {}), {frames} frames queued for this serial, \
+             newest {newest:?}, on screen {current:?}; audio worker at serial {} (eof {}), {chunks} chunks, first {first_audio:?}; \
+             clock at {:.2} s, running {}; video ready {}; has audio {}, sound device lost {}; paused {}; \
+             in memory to video {:.2} s, audio {:.2} s",
+            phase_name(self.phases[0].load(Ordering::Relaxed)),
+            phase_name(self.phases[1].load(Ordering::Relaxed)),
+            self.video_serial.load(Ordering::Acquire),
+            self.video_eof.load(Ordering::Acquire),
+            self.audio_serial.load(Ordering::Acquire),
+            self.audio_eof.load(Ordering::Acquire),
+            clock.position_us() as f64 / 1e6,
+            clock.is_running(),
+            { drop(clock); self.video_ready() },
+            self.has_audio.load(Ordering::Relaxed),
+            self.audio_lost.load(Ordering::Relaxed),
+            self.paused.load(Ordering::Relaxed),
+            self.video_buffered_us.load(Ordering::Relaxed) as f64 / 1e6,
+            self.audio_buffered_us.load(Ordering::Relaxed) as f64 / 1e6,
+        )
     }
 
     /// True when every stream was decoded to its end and played out.

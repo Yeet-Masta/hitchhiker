@@ -209,6 +209,13 @@ struct Worker<'a> {
     next_audio_pts: i64,
 }
 
+impl Worker<'_> {
+    /// Notes what this worker is doing (see `Shared::phases`).
+    fn phase(&self, phase: u8) {
+        self.shared.phases[usize::from(!self.video)].store(phase, Ordering::Relaxed);
+    }
+}
+
 enum Flow {
     Continue,
     Stop,
@@ -452,6 +459,7 @@ impl<'a> Worker<'a> {
                     .load(Ordering::Relaxed) as f64
                         / 1e6
                 );
+                worker.phase(super::shared::PHASE_SEEKING);
                 match decoder.seek(position_us) {
                     Ok(_) => {
                         audio_converter.reset();
@@ -471,6 +479,7 @@ impl<'a> Worker<'a> {
                 continue;
             }
 
+            worker.phase(super::shared::PHASE_READING);
             let frame = match decoder.next_frame() {
                 Ok(frame) => frame,
                 Err(_) if shared.interrupted() => return Ok(()),
@@ -578,6 +587,7 @@ impl<'a> Worker<'a> {
                 Some(Frame::Other) => Flow::Continue,
                 None => {
                     at_end = true;
+                    worker.phase(super::shared::PHASE_AT_END);
                     worker.publish_end();
                     Flow::Continue
                 }
@@ -667,6 +677,7 @@ impl<'a> Worker<'a> {
             gpu: None,
             matrix,
         };
+        self.phase(super::shared::PHASE_QUEUE_FULL);
         let (shared, commands, pending) = (self.shared, self.commands, &mut self.pending);
         let push = shared.push_video(frame, || Self::should_abort(shared, commands, pending));
         self.after_push(push)
@@ -735,6 +746,7 @@ impl<'a> Worker<'a> {
         let layer = feeder.as_mut()?;
         let pool = layer.pool.clone();
         let slot = loop {
+            self.phase(super::shared::PHASE_WAITING_FOR_SLOT);
             if let Some(slot) = pool.acquire() {
                 break slot;
             }
@@ -765,6 +777,7 @@ impl<'a> Worker<'a> {
             gpu: Some(slot),
             matrix: color_matrix(frame.color_space(), frame.color_range(), height),
         };
+        self.phase(super::shared::PHASE_QUEUE_FULL);
         let (shared, commands, pending) = (self.shared, self.commands, &mut self.pending);
         let push = shared.push_video(frame, || Self::should_abort(shared, commands, pending));
         Some(self.after_push(push))
@@ -855,6 +868,7 @@ impl<'a> Worker<'a> {
         // Every slot in use means the renderer is behind: wait, as a push
         // into a full queue would.
         let slot = loop {
+            self.phase(super::shared::PHASE_WAITING_FOR_SLOT);
             if let Some(slot) = pool.acquire() {
                 break slot;
             }
@@ -880,6 +894,7 @@ impl<'a> Worker<'a> {
             gpu: Some(slot),
             matrix: color_matrix(frame.color_space(), frame.color_range(), height),
         };
+        self.phase(super::shared::PHASE_QUEUE_FULL);
         let (shared, commands, pending) = (self.shared, self.commands, &mut self.pending);
         let push = shared.push_video(frame, || Self::should_abort(shared, commands, pending));
         Some(self.after_push(push))
@@ -892,6 +907,7 @@ impl<'a> Worker<'a> {
             samples,
             consumed: 0,
         };
+        self.phase(super::shared::PHASE_QUEUE_FULL);
         let (shared, commands, pending) = (self.shared, self.commands, &mut self.pending);
         let push = shared.push_audio(chunk, || Self::should_abort(shared, commands, pending));
         self.after_push(push)

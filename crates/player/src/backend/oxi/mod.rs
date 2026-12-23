@@ -50,6 +50,8 @@ const DEFAULT_MANIFEST_HEIGHT: u32 = 1080;
 const REPORT_INTERVAL: Duration = Duration::from_secs(5);
 /// A stall shorter than this is not worth a spinner.
 const STALL_THRESHOLD: Duration = Duration::from_millis(400);
+/// How long Buffering lasts before what it waits for goes in the log.
+const STALL_LOG_AFTER: Duration = Duration::from_secs(5);
 /// How often to try for a sound device after the one in use stopped.
 const AUDIO_RETRY: Duration = Duration::from_secs(1);
 
@@ -90,6 +92,8 @@ struct Session {
     duration: Option<Duration>,
     size: Option<(u32, u32)>,
     stalled_since: Option<Instant>,
+    /// Whether the current stall was written to the log.
+    stall_logged: bool,
     last_report: Instant,
 }
 
@@ -271,6 +275,7 @@ impl VideoBackend for OxiVideoBackend {
             duration: None,
             size: None,
             stalled_since: None,
+            stall_logged: false,
             last_report: Instant::now(),
         });
         self.state = PlaybackState::Loading;
@@ -506,9 +511,13 @@ impl VideoBackend for OxiVideoBackend {
 
             let state = if session.shared.clock().is_running() {
                 session.stalled_since = None;
+                session.stall_logged = false;
                 PlaybackState::Playing
             } else {
                 let since = *session.stalled_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= STALL_LOG_AFTER && !std::mem::replace(&mut session.stall_logged, true) {
+                    log::warn!("buffering for {:.1?}: {}", since.elapsed(), session.shared.describe_wait());
+                }
                 if since.elapsed() >= STALL_THRESHOLD {
                     PlaybackState::Buffering
                 } else {
