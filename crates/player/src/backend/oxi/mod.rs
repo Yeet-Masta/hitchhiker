@@ -65,6 +65,10 @@ pub struct OxiVideoBackend {
     volume: f64,
     muted: bool,
     speed: f64,
+    /// Where a session that failed had got to. The application asks for the
+    /// position after the failure, to open the next stream there; with the
+    /// session gone it read 0:00 and the video started over.
+    failed_at: Option<Duration>,
 }
 
 /// Everything belonging to one loaded source.
@@ -103,6 +107,7 @@ impl OxiVideoBackend {
             volume: 1.0,
             muted: false,
             speed: 1.0,
+            failed_at: None,
         }
     }
 
@@ -123,6 +128,7 @@ impl OxiVideoBackend {
 
     fn fail(&mut self, message: String, events: &mut Vec<PlayerEvent>) {
         log::warn!("oxivideo backend: {message}");
+        self.failed_at = self.session.as_ref().map(|_| self.position());
         self.session = None;
         events.push(PlayerEvent::Error(message.clone()));
         self.set_state(PlaybackState::Failed(message), events);
@@ -182,6 +188,7 @@ impl VideoBackend for OxiVideoBackend {
         }
 
         self.session = None;
+        self.failed_at = None;
 
         // Without a sound card the video still plays, on a wall clock.
         let device = audio::Device::open_default()
@@ -265,6 +272,7 @@ impl VideoBackend for OxiVideoBackend {
 
     fn unload(&mut self) {
         self.session = None;
+        self.failed_at = None;
         self.state = PlaybackState::Idle;
     }
 
@@ -360,7 +368,7 @@ impl VideoBackend for OxiVideoBackend {
 
     fn position(&self) -> Duration {
         let Some(session) = &self.session else {
-            return Duration::ZERO;
+            return self.failed_at.unwrap_or(Duration::ZERO);
         };
         if self.state == PlaybackState::Ended {
             if let Some(duration) = session.duration {
