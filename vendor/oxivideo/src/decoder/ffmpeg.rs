@@ -252,6 +252,15 @@ pub struct FfmpegDecoder {
     drain_index: usize,
     /// Consecutive demuxer errors; reset by every good packet.
     read_errors: u32,
+    /// Consecutive packets the decoder refused as damaged; reset by every
+    /// packet it takes.
+    skipped_packets: u32,
+    /// `current_packet` is to be sent again, not replaced by the next one:
+    /// the decoder was full (EAGAIN), or it was reopened in software.
+    resend: bool,
+    /// A stream whose decoder was reopened in software after the hardware
+    /// one failed: its packets are dropped until the next keyframe.
+    await_keyframe: Option<usize>,
 
     open_options: DecoderOptions,
 
@@ -268,6 +277,9 @@ pub struct FfmpegDecoder {
 
 /// Demuxer errors tolerated in a row before `next_frame` gives up.
 const MAX_READ_ERRORS: u32 = 10;
+/// Damaged packets skipped in a row before `next_frame` gives up: a decoder
+/// that refuses everything would otherwise leave a still picture for good.
+const MAX_SKIPPED_PACKETS: u32 = 240;
 
 impl DecoderInterface for FfmpegDecoder {
     fn streams(&mut self) -> Vec<&mut Stream> {
@@ -523,31 +535,34 @@ impl DecoderInterface for FfmpegDecoder {
                 return Ok(None);
             }
 
-            self.sync_discard();
-            match self.read_packet() {
-                Ok(..) => self.read_errors = 0,
-                Err(ffmpeg_next::Error::Eof) => {
-                    self.packets_ended = true;
-                    self.drain_index = 0;
-                    for state in &mut self.stream_state {
-                        // A decoder that already saw EOF reports an error here; that is fine.
-                        let _ = match &mut state.decoder {
-                            Some(OpenedDecoder::Video(decoder)) => decoder.send_eof(),
-                            Some(OpenedDecoder::Audio(decoder)) => decoder.send_eof(),
-                            None => Ok(()),
-                        };
-                    }
-                    continue;
-                },
-                Err(ffmpeg_next::Error::Exit) => return Err(ffmpeg_next::Error::Exit.into()),
-                Err(e) => {
-                    log::error!("FFmpeg error {e:?}");
-                    self.read_errors += 1;
-                    if self.read_errors > MAX_READ_ERRORS {
-                        return Err(e.into());
-                    }
-                    continue;
-                },
+            let resending = std::mem::take(&mut self.resend);
+            if !resending {
+                self.sync_discard();
+                match self.read_packet() {
+                    Ok(..) => self.read_errors = 0,
+                    Err(ffmpeg_next::Error::Eof) => {
+                        self.packets_ended = true;
+                        self.drain_index = 0;
+                        for state in &mut self.stream_state {
+                            // A decoder that already saw EOF reports an error here; that is fine.
+                            let _ = match &mut state.decoder {
+                                Some(OpenedDecoder::Video(decoder)) => decoder.send_eof(),
+                                Some(OpenedDecoder::Audio(decoder)) => decoder.send_eof(),
+                                None => Ok(()),
+                            };
+                        }
+                        continue;
+                    },
+                    Err(ffmpeg_next::Error::Exit) => return Err(ffmpeg_next::Error::Exit.into()),
+                    Err(e) => {
+                        log::error!("FFmpeg error {e:?}");
+                        self.read_errors += 1;
+                        if self.read_errors > MAX_READ_ERRORS {
+                            return Err(e.into());
+                        }
+                        continue;
+                    },
+                }
             }
 
             let index = self.current_packet.stream();
@@ -556,6 +571,13 @@ impl DecoderInterface for FfmpegDecoder {
             }
             if self.stream_state[index].decoder.is_none() {
                 self.stream_state[index].decoder = self.open_decoder(index)?;
+            }
+            if self.await_keyframe == Some(index) {
+                if !self.current_packet.is_key() {
+                    self.retire_packet();
+                    continue;
+                }
+                self.await_keyframe = None;
             }
 
             let time_base = self.stream_state[index].info.time_base;
@@ -570,11 +592,46 @@ impl DecoderInterface for FfmpegDecoder {
                 Some(OpenedDecoder::Audio(decoder)) => decoder.send_packet(&self.current_packet),
                 None => continue, // not an audio or video stream
             };
+            let video = matches!(self.stream_state[index].info.stream_type, StreamType::Video);
             match sent {
-                Ok(()) => { },
+                Ok(()) => self.skipped_packets = 0,
+                // The decoder holds frames it must hand out before it takes
+                // more: take them, then send this packet again. Once only,
+                // so a decoder stuck in that state cannot loop for good.
+                Err(ffmpeg_next::Error::Other { errno: ffmpeg_next::util::error::EAGAIN }) if !resending => {
+                    self.resend = true;
+                    self.pending_stream = Some(index);
+                    continue;
+                },
                 // One damaged packet (common right after a seek or on a lossy
-                // network stream) must not end playback.
-                Err(ffmpeg_next::Error::InvalidData) => log::warn!("Skipping undecodable packet in stream {index}"),
+                // network stream) must not end playback. Endless ones must.
+                Err(ffmpeg_next::Error::InvalidData) => {
+                    log::warn!("Skipping undecodable packet in stream {index}");
+                    self.skipped_packets += 1;
+                    if self.skipped_packets > MAX_SKIPPED_PACKETS {
+                        log::error!("{} undecodable packets in a row in stream {index}", self.skipped_packets);
+                        return Err(ffmpeg_next::Error::InvalidData.into());
+                    }
+                },
+                // A hardware decoder that fails (a driver error, a lost or
+                // reset device, a profile the card cannot do, such as AV1 on
+                // cards without it) is replaced by a software one, which
+                // carries on from here: the read-ahead, the position and the
+                // sound stay as they are, instead of playback ending.
+                Err(e) if video && self.open_options.gpu_index.is_some() => {
+                    log::warn!("the hardware decoder failed ({e:?}); decoding in software from here");
+                    self.open_options.gpu_index = None;
+                    self.stream_state[index].decoder = None;
+                    if self.current_packet.is_key() {
+                        self.resend = true;
+                    } else {
+                        // Frames that refer to earlier ones cannot be decoded
+                        // by a fresh decoder: wait for the next keyframe.
+                        self.await_keyframe = Some(index);
+                        self.retire_packet();
+                    }
+                    continue;
+                },
                 Err(e) => {
                     log::error!("Decode error: {:?}", e);
                     return Err(e.into());
@@ -602,6 +659,9 @@ impl FfmpegDecoder {
         self.pending_stream = None;
         self.drain_index = 0;
         self.read_errors = 0;
+        self.skipped_packets = 0;
+        self.resend = false;
+        self.await_keyframe = None;
     }
 
     fn start_reader(&mut self) {
@@ -884,6 +944,9 @@ impl FfmpegDecoder {
             pending_stream: None,
             drain_index: 0,
             read_errors: 0,
+            skipped_packets: 0,
+            resend: false,
+            await_keyframe: None,
             open_options: options,
             seek_abort,
 

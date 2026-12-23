@@ -508,6 +508,14 @@ impl<'a> Worker<'a> {
                                 worker.queue_on_gpu(pts, &mut frame, &mut importer, wide)
                             })
                         } else {
+                            // A frame the layer cannot take (decoding moved
+                            // to the CPU after a hardware failure): close the
+                            // layer, so that the window draws the picture
+                            // again instead of leaving a hole over it.
+                            #[cfg(any(windows, target_os = "linux"))]
+                            {
+                                layer_feed = None;
+                            }
                             None
                         };
                         if let Some(flow) = direct {
