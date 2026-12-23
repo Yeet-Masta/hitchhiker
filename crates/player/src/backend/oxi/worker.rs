@@ -71,6 +71,11 @@ pub(super) fn spawn(
         let status = status.clone();
         move || {
             let mut hardware = input.video && hardware_decoding_wanted();
+            // The last seek taken off `commands`. A retry in software opens
+            // the input afresh, at its start: without this, a video resumed
+            // part-way played its picture from 0:00 while the sound was at
+            // the resume point.
+            let mut last_seek = None;
             loop {
                 let mut delivered = false;
                 let result = Worker::run(
@@ -81,6 +86,7 @@ pub(super) fn spawn(
                     &status,
                     hardware,
                     &mut delivered,
+                    &mut last_seek,
                 );
                 let Err(error) = result else { return };
                 // An interrupted worker was told to stop; that is not a failure.
@@ -207,7 +213,10 @@ enum Flow {
 
 impl<'a> Worker<'a> {
     /// Decodes `input` until told to stop. `delivered` is set once a video
-    /// frame has been queued.
+    /// frame has been queued. `last_seek` is the latest seek taken off
+    /// `commands` (position and serial): a run that starts with one set
+    /// begins there.
+    #[allow(clippy::too_many_arguments)]
     fn run(
         input: &Input,
         owner: &'a Arc<Shared>,
@@ -216,6 +225,7 @@ impl<'a> Worker<'a> {
         status: &Sender<Status>,
         hardware: bool,
         delivered: &mut bool,
+        last_seek: &mut Option<(i64, u64)>,
     ) -> Result<(), String> {
         let mut options = HashMap::from([("threads".to_owned(), "0".to_owned())]);
         if input.url.starts_with("http://") || input.url.starts_with("https://") {
@@ -360,7 +370,10 @@ impl<'a> Worker<'a> {
         let mut worker = Worker {
             shared,
             commands,
-            pending: None,
+            pending: last_seek.map(|(position_us, serial)| Command::Seek {
+                position_us,
+                serial,
+            }),
             serial: shared.serial(),
             skip_until_us: i64::MIN,
             video,
@@ -422,6 +435,7 @@ impl<'a> Worker<'a> {
                 // The new serial is adopted either way: the backend already
                 // dropped everything queued under the old one.
                 worker.serial = serial;
+                *last_seek = Some((position_us, serial));
                 log::debug!(
                     "seek to {:.1} s ({} in memory up to {:.1} s)",
                     position_us as f64 / 1e6,
