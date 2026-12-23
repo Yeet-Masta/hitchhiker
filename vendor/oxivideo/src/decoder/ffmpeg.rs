@@ -820,7 +820,7 @@ impl FfmpegDecoder {
             _ => None,
         };
 
-        let input_context = match input {
+        let mut input_context = match input {
             IoType::FileOrUrl(mut s) => {
                 if s.starts_with("fd:") {
                     options_avdict.set("fd", &s[3..]);
@@ -915,6 +915,22 @@ impl FfmpegDecoder {
         }
 
         let hls = input_context.format().name() == "hls";
+        if hls {
+            // Every segment and playlist reload goes through `io_open`.
+            // FFmpeg 9.1's own gives up on a segment at once while the
+            // network is down, skips it, and after a few such segments fails
+            // `av_assert0(v->input)` and aborts the whole process; a live
+            // playlist ends after two failed reloads. Retried here instead.
+            unsafe {
+                let raw = input_context.as_mut_ptr();
+                if let Some(default) = (*raw).io_open {
+                    let _ = DEFAULT_IO_OPEN.set(default);
+                    if DEFAULT_IO_OPEN.get() == Some(&default) {
+                        (*raw).io_open = Some(retrying_io_open);
+                    }
+                }
+            }
+        }
         let context = Arc::new(Mutex::new(input_context));
         let reader = options.read_ahead_bytes.filter(|bytes| *bytes > 0).map(|limit| {
             let time_bases = stream_state.iter().map(|state| ffmpeg_next::Rational::new(state.info.time_base.0, state.info.time_base.1)).collect();
@@ -982,6 +998,89 @@ fn hardware_capable_decoder(id: codec::Id) -> Option<ffmpeg_next::Codec> {
         if !has_hw_device_config(codec) { continue; }
         let name = unsafe { std::ffi::CStr::from_ptr(c.name) }.to_str().ok()?;
         return ffmpeg_next::decoder::find_by_name(name);
+    }
+}
+
+type IoOpen = unsafe extern "C" fn(*mut ffi::AVFormatContext, *mut *mut ffi::AVIOContext, *const std::os::raw::c_char, std::os::raw::c_int, *mut *mut ffi::AVDictionary) -> std::os::raw::c_int;
+
+/// FFmpeg's own `io_open`, which `retrying_io_open` calls.
+static DEFAULT_IO_OPEN: std::sync::OnceLock<IoOpen> = std::sync::OnceLock::new();
+
+/// How long a segment or playlist is retried before its error is let
+/// through.
+const IO_RETRY_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether an error opening a segment or a playlist may pass with time: a
+/// network that is down, a server error. A refused request (an expired or
+/// wrong URL) will not, apart from "too many requests".
+fn retryable_open_error(code: std::os::raw::c_int) -> bool {
+    !matches!(
+        code,
+        ffi::AVERROR_EXIT
+            | ffi::AVERROR_EOF
+            | ffi::AVERROR_HTTP_BAD_REQUEST
+            | ffi::AVERROR_HTTP_UNAUTHORIZED
+            | ffi::AVERROR_HTTP_FORBIDDEN
+            | ffi::AVERROR_HTTP_NOT_FOUND
+            | ffi::AVERROR_HTTP_OTHER_4XX
+    )
+}
+
+/// `io_open` for HLS inputs: FFmpeg's own, retried with a growing pause
+/// while the error may pass, until it works, the input's interrupt callback
+/// fires (the decoder closing, a seek) or [`IO_RETRY_FOR`] runs out.
+///
+/// Each attempt also asks the HTTP protocol to reconnect within a transfer:
+/// the HLS demuxer hands segments only some of the input's options, and
+/// without these a connection dropped mid-segment lost the rest of it.
+unsafe extern "C" fn retrying_io_open(
+    s: *mut ffi::AVFormatContext,
+    pb: *mut *mut ffi::AVIOContext,
+    url: *const std::os::raw::c_char,
+    flags: std::os::raw::c_int,
+    options: *mut *mut ffi::AVDictionary,
+) -> std::os::raw::c_int {
+    // SAFETY: called by FFmpeg with its own valid arguments; `options` may
+    // be null, `*options` may be null. Each attempt gets a copy, so that
+    // what one attempt consumed is there for the next.
+    unsafe {
+        let Some(open) = DEFAULT_IO_OPEN.get().copied() else { return ffi::AVERROR_EXIT };
+        let interrupted = || {
+            let callback = (*s).interrupt_callback;
+            callback.callback.is_some_and(|f| f(callback.opaque) != 0)
+        };
+        let deadline = std::time::Instant::now() + IO_RETRY_FOR;
+        let mut pause = std::time::Duration::from_millis(250);
+        loop {
+            let mut attempt: *mut ffi::AVDictionary = std::ptr::null_mut();
+            if !options.is_null() {
+                ffi::av_dict_copy(&mut attempt, *options, 0);
+            }
+            for (key, value) in [(c"reconnect", c"1"), (c"reconnect_streamed", c"1"), (c"reconnect_on_network_error", c"1"), (c"reconnect_delay_max", c"4")] {
+                ffi::av_dict_set(&mut attempt, key.as_ptr(), value.as_ptr(), ffi::AV_DICT_DONT_OVERWRITE);
+            }
+            let result = open(s, pb, url, flags, &mut attempt);
+            if result >= 0 || !retryable_open_error(result) || interrupted() || std::time::Instant::now() + pause >= deadline {
+                // Hand back what this attempt left unused, as FFmpeg's own does.
+                if options.is_null() {
+                    ffi::av_dict_free(&mut attempt);
+                } else {
+                    ffi::av_dict_free(options);
+                    *options = attempt;
+                }
+                return result;
+            }
+            ffi::av_dict_free(&mut attempt);
+            log::warn!("opening {} failed ({}); trying again in {:.2?}", std::ffi::CStr::from_ptr(url).to_string_lossy(), ffmpeg_next::Error::from(result), pause);
+            let until = std::time::Instant::now() + pause;
+            while std::time::Instant::now() < until {
+                if interrupted() {
+                    return ffi::AVERROR_EXIT;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            pause = (pause * 2).min(std::time::Duration::from_secs(2));
+        }
     }
 }
 
