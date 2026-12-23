@@ -554,6 +554,8 @@ impl DecoderInterface for FfmpegDecoder {
                         continue;
                     },
                     Err(ffmpeg_next::Error::Exit) => return Err(ffmpeg_next::Error::Exit.into()),
+                    // `read_packet` was woken (see `DecoderOptions::wake`).
+                    Err(ffmpeg_next::Error::Other { errno: ffmpeg_next::util::error::EAGAIN }) => return Err(VideoProcessingError::Woken),
                     Err(e) => {
                         log::error!("FFmpeg error {e:?}");
                         self.read_errors += 1;
@@ -770,6 +772,9 @@ impl FfmpegDecoder {
             if let Some(end) = queue.end { return Err(end); }
             if self.open_options.interrupt.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Err(ffmpeg_next::Error::Exit);
+            }
+            if self.open_options.wake.as_ref().is_some_and(|flag| flag.swap(false, std::sync::atomic::Ordering::AcqRel)) {
+                return Err(ffmpeg_next::Error::Other { errno: ffmpeg_next::util::error::EAGAIN });
             }
             reader.changed.wait_for(&mut queue, std::time::Duration::from_millis(50));
         }

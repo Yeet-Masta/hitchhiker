@@ -30,7 +30,7 @@ mod surface;
 mod worker;
 mod zerocopy;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -75,6 +75,9 @@ pub struct OxiVideoBackend {
 struct Session {
     shared: Arc<Shared>,
     commands: Vec<Sender<Command>>,
+    /// One for each worker: makes a worker waiting on the network take a
+    /// command at once.
+    wakes: Vec<Arc<AtomicBool>>,
     status: Receiver<Status>,
     /// Keeps the sound card stream alive.
     audio: Option<audio::Output>,
@@ -221,6 +224,7 @@ impl VideoBackend for OxiVideoBackend {
             video: true,
             audio: with_audio && audio_url.is_none(),
             max_height,
+            wake: Arc::default(),
         }];
         if let Some(url) = audio_url.filter(|_| with_audio) {
             inputs.push(Input {
@@ -228,11 +232,13 @@ impl VideoBackend for OxiVideoBackend {
                 video: false,
                 audio: true,
                 max_height: None,
+                wake: Arc::default(),
             });
         }
 
         let (status_tx, status) = mpsc::channel();
         let opening = inputs.len();
+        let wakes = inputs.iter().map(|input| input.wake.clone()).collect();
         // A start position is the workers' first command, taken before they
         // decode anything: the first picture is from there, not the start.
         let start_us = start.as_micros() as i64;
@@ -255,6 +261,7 @@ impl VideoBackend for OxiVideoBackend {
         self.session = Some(Session {
             shared,
             commands,
+            wakes,
             status,
             audio,
             audio_retry: Instant::now(),
@@ -321,6 +328,9 @@ impl VideoBackend for OxiVideoBackend {
                 position_us,
                 serial,
             });
+        }
+        for wake in &session.wakes {
+            wake.store(true, Ordering::Release);
         }
         session.shared.wake_workers();
         session.stalled_since = None;

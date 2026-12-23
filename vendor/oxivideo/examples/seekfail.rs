@@ -21,6 +21,7 @@ fn open(input: IoType<'static>) -> Result<Decoder, VideoProcessingError> {
         // Small, so the read-ahead fills and its thread goes to sleep.
         read_ahead_bytes: Some(256 * 1024),
         buffered_until_us: None,
+        wake: None,
     })?;
     for stream in decoder.streams() {
         stream.decode = matches!(stream.stream_type, StreamType::Video);

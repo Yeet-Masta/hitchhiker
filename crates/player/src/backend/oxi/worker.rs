@@ -2,7 +2,7 @@
 //! decoder and pushing converted frames into [`Shared`].
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use gpu_video::{
     AudioConverter, AudioFrameInterface, ColorRange, ColorSpace, Decoder, DecoderOptions, Frame,
-    PixelFormat, StreamType, VideoConverter, VideoFrameInterface,
+    PixelFormat, StreamType, VideoConverter, VideoFrameInterface, VideoProcessingError,
 };
 
 #[cfg(windows)]
@@ -40,6 +40,9 @@ pub(super) struct Input {
     pub audio: bool,
     /// For inputs offering several resolutions: the tallest one to accept.
     pub max_height: Option<u32>,
+    /// Set by the backend after sending a command, so that a worker waiting
+    /// on the network for data takes it at once (see `DecoderOptions::wake`).
+    pub wake: Arc<AtomicBool>,
 }
 
 pub(super) enum Command {
@@ -290,6 +293,7 @@ impl<'a> Worker<'a> {
                 gpu_index: hardware.then_some(0),
                 custom_options: options,
                 interrupt: Some(shared.interrupt.clone()),
+                wake: Some(input.wake.clone()),
                 // Network waits happen in a reader thread, with this much
                 // compressed data between it and the decoder.
                 read_ahead_bytes: Some(if input.video {
@@ -470,6 +474,9 @@ impl<'a> Worker<'a> {
             let frame = match decoder.next_frame() {
                 Ok(frame) => frame,
                 Err(_) if shared.interrupted() => return Ok(()),
+                // A command came while the input waited on the network: a
+                // seek within what is in memory is then shown at once.
+                Err(VideoProcessingError::Woken) => continue,
                 Err(e) => return Err(format!("decoding failed: {e}")),
             };
             let flow = match frame {
