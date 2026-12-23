@@ -273,7 +273,13 @@ pub struct FfmpegDecoder {
     /// For an HLS media playlist: where each segment starts, microseconds,
     /// as FFmpeg's HLS demuxer counts them. See `seek`.
     hls_segments: Vec<i64>,
+    /// The segment times, while they are still being fetched.
+    hls_segments_pending: Option<std::sync::mpsc::Receiver<Vec<i64>>>,
 }
+
+/// Longest the open waits for an HLS playlist's segment times, fetched
+/// alongside it.
+const SEGMENTS_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Demuxer errors tolerated in a row before `next_frame` gives up.
 const MAX_READ_ERRORS: u32 = 10;
@@ -341,6 +347,11 @@ impl DecoderInterface for FfmpegDecoder {
             // its segment (seconds at 4K) and lands on the next one. Asked
             // for the segment's start, the first packet is its keyframe;
             // callers decode on from there to the exact frame.
+            if self.hls_segments.is_empty() {
+                if let Some(segments) = self.hls_segments_pending.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                    self.hls_segments = segments;
+                }
+            }
             let video = reference.is_some_and(|index| matches!(self.stream_state[index].info.stream_type, StreamType::Video));
             let segment_start = video.then(|| segment_start(&self.hls_segments, timestamp_us)).flatten();
             let by_stream = reference.and_then(|index| context.stream(index).map(|s| (index, s.time_base()))).is_some_and(|(index, time_base)| {
@@ -672,7 +683,10 @@ impl FfmpegDecoder {
         let (worker, context) = (reader.clone(), self.context.clone());
         // Detached: it ends when the decoder is dropped (see `Drop`).
         if let Err(e) = std::thread::Builder::new().name("gpu-video-read".into()).spawn(move || worker.run(context)) {
-            log::error!("Failed to start the read-ahead thread: {e}");
+            // Waiting on a queue nobody fills would hang for good: read
+            // each packet when it is wanted instead.
+            log::error!("Failed to start the read-ahead thread: {e}; reading without it");
+            self.reader = None;
         }
     }
 
@@ -818,9 +832,16 @@ impl FfmpegDecoder {
                     .filter(|(k, _)| !OWN_OPTIONS.contains(&k.as_str()))
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
+                let interrupt = options.interrupt.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::Builder::new().name("gpu-video-playlist".into())
-                    .spawn(move || read_url(&url, &http_options).and_then(|text| hls_segment_starts(&String::from_utf8_lossy(&text))))
+                    .spawn(move || {
+                        if let Some(segments) = read_url(&url, &http_options, interrupt).and_then(|text| hls_segment_starts(&String::from_utf8_lossy(&text))) {
+                            let _ = tx.send(segments);
+                        }
+                    })
                     .ok()
+                    .map(|_| rx)
             },
             _ => None,
         };
@@ -972,7 +993,10 @@ impl FfmpegDecoder {
             seek_abort,
 
             stream_state,
-            hls_segments: segments_fetch.and_then(|fetch| fetch.join().ok().flatten()).unwrap_or_default(),
+            // Usually here by now (it started with the open). If not, the
+            // first picture does not wait for it: seeks pick it up later.
+            hls_segments: segments_fetch.as_ref().and_then(|rx| rx.recv_timeout(SEGMENTS_WAIT).ok()).unwrap_or_default(),
+            hls_segments_pending: segments_fetch,
         })
     }
 }
@@ -1089,14 +1113,29 @@ unsafe extern "C" fn retrying_io_open(
     }
 }
 
-fn read_url(url: &str, options: &[(String, String)]) -> Option<Vec<u8>> {
+/// Interrupt callback for `read_url`: `opaque` is the `AtomicBool` the
+/// decoder's caller sets to abort blocking I/O.
+unsafe extern "C" fn flag_interrupt(opaque: *mut std::os::raw::c_void) -> std::os::raw::c_int {
+    // SAFETY: `read_url` keeps the flag alive while FFmpeg may call this.
+    unsafe { (*(opaque as *const std::sync::atomic::AtomicBool)).load(std::sync::atomic::Ordering::Relaxed) as std::os::raw::c_int }
+}
+
+/// Reads all of `url`. `interrupt`, when set, abandons the transfer: without
+/// it a slow or stalled server held opening the input (which waits for
+/// this) for up to the read timeout, and a closed player's thread with it.
+fn read_url(url: &str, options: &[(String, String)], interrupt: Option<Arc<std::sync::atomic::AtomicBool>>) -> Option<Vec<u8>> {
     let mut dictionary = Dictionary::new();
     for (k, v) in options { dictionary.set(k, v); }
     let url = std::ffi::CString::new(url).ok()?;
     unsafe {
         let mut io: *mut ffi::AVIOContext = std::ptr::null_mut();
         let mut dictionary = dictionary.disown();
-        let opened = ffi::avio_open2(&mut io, url.as_ptr(), ffi::AVIO_FLAG_READ, std::ptr::null(), &mut dictionary);
+        let callback = interrupt.as_ref().map(|flag| ffi::AVIOInterruptCB {
+            callback: Some(flag_interrupt),
+            opaque: Arc::as_ptr(flag) as *mut std::os::raw::c_void,
+        });
+        let callback_ptr = callback.as_ref().map_or(std::ptr::null(), |cb| cb as *const ffi::AVIOInterruptCB);
+        let opened = ffi::avio_open2(&mut io, url.as_ptr(), ffi::AVIO_FLAG_READ, callback_ptr, &mut dictionary);
         ffi::av_dict_free(&mut dictionary);
         if opened < 0 { return None; }
         let mut out = Vec::new();
