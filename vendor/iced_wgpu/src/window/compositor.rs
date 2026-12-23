@@ -288,6 +288,31 @@ impl Compositor {
 
             match result {
                 Ok((device, queue)) => {
+                    // hitchhiker: wgpu's default for an error that no error
+                    // scope catches is to panic. One bad texture or bind
+                    // group (sizes from a video stream, a driver reset that
+                    // lost the device) then closed the whole application.
+                    // Log it instead; a lost device is logged once by wgpu
+                    // and its later errors here, a few at a time.
+                    let errors_seen =
+                        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    device.on_uncaptured_error(std::sync::Arc::new(
+                        move |error: wgpu::Error| {
+                            let n = errors_seen.fetch_add(
+                                1,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            if n < 20 || n % 1000 == 0 {
+                                log::error!("graphics error #{}: {error}", n + 1);
+                            }
+                        },
+                    ));
+                    device.set_device_lost_callback(|reason, message| {
+                        log::error!(
+                            "graphics device lost ({reason:?}): {message}"
+                        );
+                    });
+
                     let engine = Engine::new(
                         &adapter,
                         device,
