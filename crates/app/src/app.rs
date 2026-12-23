@@ -1894,6 +1894,14 @@ impl App {
                 if !matches!(&self.route, Route::Watch(current) if *current == id) {
                     return Task::none();
                 }
+                // Leaving a video and coming back to it before its first
+                // request answered sends a second one, and both answers pass
+                // the check above: the second restarted the video (and its
+                // chosen quality) and marked it watched again.
+                if !self.watch_state.streams.is_empty() {
+                    log::debug!("streams for {id} came again; already playing");
+                    return Task::none();
+                }
                 log::info!("streams after {:.1?}", self.opened.elapsed());
                 let (streams, preferred) = match result {
                     Ok(streams) => arrange_streams(
