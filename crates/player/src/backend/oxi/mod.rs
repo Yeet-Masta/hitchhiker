@@ -50,6 +50,8 @@ const DEFAULT_MANIFEST_HEIGHT: u32 = 1080;
 const REPORT_INTERVAL: Duration = Duration::from_secs(5);
 /// A stall shorter than this is not worth a spinner.
 const STALL_THRESHOLD: Duration = Duration::from_millis(400);
+/// How often to try for a sound device after the one in use stopped.
+const AUDIO_RETRY: Duration = Duration::from_secs(1);
 
 static NEXT_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -71,7 +73,9 @@ struct Session {
     commands: Vec<Sender<Command>>,
     status: Receiver<Status>,
     /// Keeps the sound card stream alive.
-    _audio: Option<audio::Output>,
+    audio: Option<audio::Output>,
+    /// When a sound device was last tried for, after the one in use stopped.
+    audio_retry: Instant,
     /// Workers that have not reported `Opened` yet.
     opening: usize,
     loaded: bool,
@@ -245,7 +249,8 @@ impl VideoBackend for OxiVideoBackend {
             shared,
             commands,
             status,
-            _audio: audio,
+            audio,
+            audio_retry: Instant::now(),
             opening,
             loaded: false,
             want_play: true,
@@ -452,6 +457,13 @@ impl VideoBackend for OxiVideoBackend {
             self.state,
             PlaybackState::Playing | PlaybackState::Buffering
         ) {
+            if session.shared.audio_lost.load(Ordering::Acquire)
+                && session.shared.has_audio.load(Ordering::Relaxed)
+                && session.audio_retry.elapsed() >= AUDIO_RETRY
+            {
+                session.audio_retry = Instant::now();
+                reopen_audio(session);
+            }
             // The surface advances the frame queue when it is drawn. Scrolled
             // out of view it is not drawn, and a full queue would stall the
             // decoder and, with it, the sound: advance it from here as well.
@@ -488,5 +500,41 @@ impl VideoBackend for OxiVideoBackend {
             self.set_state(state, &mut events);
         }
         events
+    }
+}
+
+/// Opens the default sound device again after the one in use stopped. The
+/// workers convert sound to the format the session started with, so a
+/// device that wants another one waits for the next video.
+fn reopen_audio(session: &mut Session) {
+    // The stopped stream is dropped first: some hosts hold the device until
+    // its stream is closed.
+    session.audio = None;
+    let shared = &session.shared;
+    let device = match audio::Device::open_default() {
+        Ok(device) => device,
+        Err(e) => {
+            log::debug!("no sound device yet: {e}");
+            return;
+        }
+    };
+    if device.sample_rate() != shared.sample_rate || device.channels() != shared.channels {
+        log::debug!(
+            "the sound device wants {} Hz, {} channels; this video plays on without sound",
+            device.sample_rate(),
+            device.channels()
+        );
+        return;
+    }
+    shared.audio_found();
+    match device.start(shared.clone()) {
+        Ok(output) => {
+            log::info!("sound is back on the default output device");
+            session.audio = Some(output);
+        }
+        Err(e) => {
+            log::debug!("the sound device did not start: {e}");
+            shared.lose_audio();
+        }
     }
 }

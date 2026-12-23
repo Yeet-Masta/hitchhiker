@@ -199,6 +199,11 @@ pub(super) struct Shared {
     pub audio_serial: AtomicU64,
     pub video_eof: AtomicBool,
     pub audio_eof: AtomicBool,
+    /// Set when the sound device stopped (unplugged, switched off, the
+    /// stream invalidated). Nothing then moves the clock from the device's
+    /// side, so it runs on wall time and sound already played is dropped,
+    /// until the backend has opened a device again.
+    pub audio_lost: AtomicBool,
     /// How far each kind's input is in memory, in microseconds (`i64::MAX`:
     /// to the end). Written by the decoders' read-ahead threads; a kind
     /// with no input of its own stays at `i64::MAX`.
@@ -263,6 +268,7 @@ impl Shared {
             audio_serial: AtomicU64::new(0),
             video_eof: AtomicBool::new(false),
             audio_eof: AtomicBool::new(false),
+            audio_lost: AtomicBool::new(false),
             video_buffered_us: Arc::new(AtomicI64::new(i64::MAX)),
             audio_buffered_us: Arc::new(AtomicI64::new(i64::MAX)),
             gpu: Mutex::default(),
@@ -341,6 +347,9 @@ impl Shared {
 
     /// True when every stream was decoded to its end and played out.
     pub fn finished(&self) -> bool {
+        if self.audio_lost.load(Ordering::Acquire) {
+            self.discard_played_audio();
+        }
         let serial = self.serial();
         let done = |has: &AtomicBool, at: &AtomicU64, eof: &AtomicBool| {
             !has.load(Ordering::Relaxed)
@@ -381,7 +390,14 @@ impl Shared {
     /// Without an audio stream nothing else moves the clock, so let it run on
     /// wall time whenever playback is wanted and a picture is available.
     pub fn free_run(&self) {
-        if self.has_audio.load(Ordering::Relaxed) || self.paused.load(Ordering::Relaxed) {
+        if self.paused.load(Ordering::Relaxed) {
+            return;
+        }
+        // A sound device that stopped calls back no more: the clock would
+        // stay frozen at the next pause or seek, on Buffering for good.
+        if self.audio_lost.load(Ordering::Acquire) {
+            self.discard_played_audio();
+        } else if self.has_audio.load(Ordering::Relaxed) {
             return;
         }
         if self.video_ready() {
@@ -498,6 +514,18 @@ impl Shared {
             if should_abort() {
                 return Push::Aborted;
             }
+            if self.audio_lost.load(Ordering::Acquire) {
+                // Nothing plays the queue: drop what the clock has passed,
+                // so the worker keeps pace with the picture. The clock is
+                // read without the queue held (`begin_seek` takes the clock
+                // first, then the queue).
+                drop(queue);
+                self.discard_played_audio();
+                queue = lock(&self.audio);
+                if queue.samples <= limit {
+                    break;
+                }
+            }
             queue = self
                 .audio_space
                 .wait_timeout(queue, Duration::from_millis(20))
@@ -511,8 +539,49 @@ impl Shared {
 
     /// Fills the sound card's buffer and re-anchors the clock to what it is
     /// about to play. `delay` is how long until `out[0]` is audible.
+    /// The sound device stopped: play on without it (see `audio_lost`).
+    pub fn lose_audio(&self) {
+        if !self.audio_lost.swap(true, Ordering::AcqRel) {
+            self.audio_space.notify_all();
+        }
+    }
+
+    /// A sound device is open again; it takes over the clock from its
+    /// first callback.
+    pub fn audio_found(&self) {
+        lock(&self.stretch).take();
+        self.audio_lost.store(false, Ordering::Release);
+    }
+
+    /// Drops queued sound that ends before the clock's position, or belongs
+    /// to an earlier seek. Only used while no device plays the queue.
+    fn discard_played_audio(&self) {
+        let position = self.clock().position_us();
+        let serial = self.serial();
+        let channels = self.channels.max(1) as usize;
+        let rate = self.sample_rate.max(1) as i64;
+        let mut queue = lock(&self.audio);
+        while let Some(chunk) = queue.chunks.front() {
+            let frames = (chunk.samples.len() / channels) as i64;
+            let end_us = chunk.pts_us + frames * 1_000_000 / rate;
+            if chunk.serial == serial && end_us > position {
+                break;
+            }
+            let left = chunk.samples.len() - chunk.consumed;
+            queue.samples -= left;
+            queue.chunks.pop_front();
+        }
+        drop(queue);
+        self.audio_space.notify_all();
+    }
+
     pub fn fill_audio(&self, out: &mut [f32], delay: Duration) {
         out.fill(0.0);
+        // A stream reported as failed that still calls back must not pull
+        // the clock around while the backend replaces it.
+        if self.audio_lost.load(Ordering::Acquire) {
+            return;
+        }
         if self.paused.load(Ordering::Relaxed) {
             // `pause` froze the clock already.
             return;
@@ -636,6 +705,75 @@ impl Shared {
                 clock.run()
             }
             None => clock.freeze(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `ms` milliseconds of 48 kHz stereo silence starting at `pts_us`.
+    fn chunk(serial: u64, pts_us: i64, ms: usize) -> AudioChunk {
+        AudioChunk {
+            serial,
+            pts_us,
+            samples: vec![0.0; 48 * ms * 2],
+            consumed: 0,
+        }
+    }
+
+    #[test]
+    fn a_lost_sound_device_lets_the_clock_run_and_drops_played_sound() {
+        let shared = Shared::new(1, 48_000, 2, 1.0);
+        // No video stream: the picture never holds the clock back here.
+        shared.has_audio.store(true, Ordering::Relaxed);
+        let serial = shared.begin_seek(1_000_000);
+        for start in [1_000_000, 1_100_000, 1_200_000] {
+            assert!(matches!(
+                shared.push_audio(chunk(serial, start, 100), || false),
+                Push::Queued
+            ));
+        }
+
+        // With a device, only its callbacks move the clock.
+        shared.free_run();
+        assert!(!shared.clock().is_running());
+
+        // Without one, a seek or a pause would leave it frozen for good.
+        shared.lose_audio();
+        shared.clock().set(1_150_000);
+        shared.free_run();
+        assert!(shared.clock().is_running());
+        // The chunk the clock has passed is dropped; the rest waits.
+        assert_eq!(lock(&shared.audio).chunks.len(), 2);
+        assert_eq!(lock(&shared.audio).chunks[0].pts_us, 1_100_000);
+
+        // A paused video stays paused.
+        shared.clock().freeze();
+        shared.paused.store(true, Ordering::Relaxed);
+        shared.free_run();
+        assert!(!shared.clock().is_running());
+
+        // A device found again takes the clock back.
+        shared.audio_found();
+        shared.paused.store(false, Ordering::Relaxed);
+        shared.free_run();
+        assert!(!shared.clock().is_running());
+    }
+
+    #[test]
+    fn pushing_sound_without_a_device_does_not_wait_for_it() {
+        let shared = Shared::new(1, 48_000, 2, 1.0);
+        shared.has_audio.store(true, Ordering::Relaxed);
+        let serial = shared.begin_seek(0);
+        shared.lose_audio();
+        // Far more than the queue holds: with nobody playing it, a push
+        // used to wait until a seek. Here the clock has passed all of it.
+        shared.clock().set(i64::MAX / 2);
+        for i in 0..200 {
+            let pushed = shared.push_audio(chunk(serial, i * 100_000, 100), || false);
+            assert!(matches!(pushed, Push::Queued));
         }
     }
 }
