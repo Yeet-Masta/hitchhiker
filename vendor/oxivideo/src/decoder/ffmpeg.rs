@@ -278,8 +278,10 @@ pub struct FfmpegDecoder {
 }
 
 /// Longest the open waits for an HLS playlist's segment times, fetched
-/// alongside it.
-const SEGMENTS_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// alongside it. The first seek (a start position) needs them: without
+/// them it lands a segment late, and starts on YouTube stalled. The wait
+/// ends early when the decoder is interrupted.
+const SEGMENTS_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Demuxer errors tolerated in a row before `next_frame` gives up.
 const MAX_READ_ERRORS: u32 = 10;
@@ -975,6 +977,7 @@ impl FfmpegDecoder {
             })
         });
 
+        let hls_segments = segments_fetch.as_ref().and_then(|rx| wait_for_segments(rx, options.interrupt.as_deref())).unwrap_or_default();
         Ok(Self {
             context,
             reader,
@@ -995,7 +998,7 @@ impl FfmpegDecoder {
             stream_state,
             // Usually here by now (it started with the open). If not, the
             // first picture does not wait for it: seeks pick it up later.
-            hls_segments: segments_fetch.as_ref().and_then(|rx| rx.recv_timeout(SEGMENTS_WAIT).ok()).unwrap_or_default(),
+            hls_segments,
             hls_segments_pending: segments_fetch,
         })
     }
@@ -1057,11 +1060,9 @@ fn retryable_open_error(code: std::os::raw::c_int) -> bool {
 
 /// `io_open` for HLS inputs: FFmpeg's own, retried with a growing pause
 /// while the error may pass, until it works, the input's interrupt callback
-/// fires (the decoder closing, a seek) or [`IO_RETRY_FOR`] runs out.
-///
-/// Each attempt also asks the HTTP protocol to reconnect within a transfer:
-/// the HLS demuxer hands segments only some of the input's options, and
-/// without these a connection dropped mid-segment lost the rest of it.
+/// fires (the decoder closing, a seek) or [`IO_RETRY_FOR`] runs out. The
+/// options FFmpeg passes are used as they are: a first attempt that works
+/// behaves exactly as before.
 unsafe extern "C" fn retrying_io_open(
     s: *mut ffi::AVFormatContext,
     pb: *mut *mut ffi::AVIOContext,
@@ -1085,9 +1086,6 @@ unsafe extern "C" fn retrying_io_open(
             if !options.is_null() {
                 ffi::av_dict_copy(&mut attempt, *options, 0);
             }
-            for (key, value) in [(c"reconnect", c"1"), (c"reconnect_streamed", c"1"), (c"reconnect_on_network_error", c"1"), (c"reconnect_delay_max", c"4")] {
-                ffi::av_dict_set(&mut attempt, key.as_ptr(), value.as_ptr(), ffi::AV_DICT_DONT_OVERWRITE);
-            }
             let result = open(s, pb, url, flags, &mut attempt);
             if result >= 0 || !retryable_open_error(result) || interrupted() || std::time::Instant::now() + pause >= deadline {
                 // Hand back what this attempt left unused, as FFmpeg's own does.
@@ -1109,6 +1107,22 @@ unsafe extern "C" fn retrying_io_open(
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             pause = (pause * 2).min(std::time::Duration::from_secs(2));
+        }
+    }
+}
+
+/// The segment times from the side fetch, waiting for them up to
+/// [`SEGMENTS_WAIT`] unless `interrupt` is set first.
+fn wait_for_segments(rx: &std::sync::mpsc::Receiver<Vec<i64>>, interrupt: Option<&std::sync::atomic::AtomicBool>) -> Option<Vec<i64>> {
+    let deadline = std::time::Instant::now() + SEGMENTS_WAIT;
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(segments) => return Some(segments),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if std::time::Instant::now() >= deadline || interrupt.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+            return None;
         }
     }
 }

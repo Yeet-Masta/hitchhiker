@@ -324,7 +324,10 @@ impl VideoBackend for OxiVideoBackend {
     }
 
     fn seek(&mut self, position: Duration) -> Result<(), PlayerError> {
-        let Some(session) = self.session.as_mut().filter(|s| s.loaded) else {
+        // Also while the first picture is still coming: the workers take
+        // seeks at any time, and a start that stalled could not be left any
+        // other way than by opening the video again.
+        let Some(session) = self.session.as_mut() else {
             return Err(PlayerError::NotLoaded);
         };
         let position = session.duration.map_or(position, |d| position.min(d));
