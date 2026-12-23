@@ -409,6 +409,12 @@ impl Pipeline {
         frame: &VideoFrame,
         bounds: &Rectangle,
     ) {
+        // Larger than the renderer can hold (a GPU that only meets
+        // downlevel limits, 2048 on some OpenGL drivers): creating the
+        // textures would be a validation error. Say so once, draw nothing.
+        if !fits(device, frame.width, frame.height) {
+            return;
+        }
         let layout = (frame.width, frame.height, frame.interleaved);
         if self
             .targets
@@ -594,6 +600,10 @@ impl Pipeline {
         if link.pool.as_ref().is_some_and(|pool| {
             (pool.width, pool.height, pool.interop, pool.wide) == (width, height, interop, wide)
         }) {
+            return;
+        }
+        if !fits(device, width, height) {
+            link.failed = true;
             return;
         }
         let textures = match zerocopy::Textures::create(device, width, height, interop, wide) {
@@ -872,4 +882,16 @@ impl Pipeline {
             used: true,
         }
     }
+}
+
+/// Whether frames of `width` x `height` fit in the renderer's textures;
+/// logs the first time they do not.
+fn fits(device: &wgpu::Device, width: u32, height: u32) -> bool {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let max = device.limits().max_texture_dimension_2d;
+    let fits = width <= max && height <= max;
+    if !fits && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::warn!("{width}x{height} frames are larger than this graphics driver's {max} pixel textures; choose a lower quality");
+    }
+    fits
 }

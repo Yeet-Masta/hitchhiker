@@ -260,8 +260,13 @@ impl Compositor {
             .using_resolution(adapter.limits())];
 
         #[cfg(not(target_arch = "wasm32"))]
-        let limits =
-            [wgpu::Limits::default(), wgpu::Limits::downlevel_defaults()];
+        // hitchhiker: the downlevel fallback (2048 pixel textures) with the
+        // texture sizes the adapter really has, so that video above 1080p
+        // fits where the driver allows it (OpenGL on Linux, for one).
+        let limits = [
+            wgpu::Limits::default(),
+            wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+        ];
 
         let limits = limits.into_iter().map(|limits| wgpu::Limits {
             max_bind_groups: 2,
