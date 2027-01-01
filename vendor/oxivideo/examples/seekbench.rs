@@ -38,6 +38,7 @@ fn main() -> Result<(), VideoProcessingError> {
             interrupt: None,
             read_ahead_bytes: Some(96 * 1024 * 1024),
             buffered_until_us: None,
+            wake: None,
         },
     )?;
     println!("opened in {:.0?}", opened.elapsed());

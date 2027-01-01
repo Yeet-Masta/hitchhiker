@@ -50,6 +50,10 @@ use super::zerocopy::{Exported, Pool, VaapiImporter};
 /// A widget placement older than this means the widget is not being drawn:
 /// take the picture off screen (see `layer.rs`).
 const STALE: Duration = Duration::from_millis(1500);
+/// The same while paused, when the app redraws only once a second: 1.5 s
+/// was half a second of slack, and a slower redraw took a paused picture off
+/// screen, leaving a black hole in the window until the next one.
+const STALE_PAUSED: Duration = Duration::from_millis(2500);
 
 /// Whether the video can go on a layer: the window is a Wayland one drawn
 /// with premultiplied alpha.
@@ -125,8 +129,11 @@ impl Feeder {
                 return Err(error);
             }
             Err(_) => {
+                // The thread may be stuck in what timed out: waiting for it
+                // would hang this (decode) thread with it. It sees `stop`
+                // and ends by itself if it ever gets going.
                 stop.store(true, Ordering::Release);
-                let _ = thread.join();
+                drop(thread);
                 return Err("the layer did not start".to_owned());
             }
         }
@@ -369,10 +376,12 @@ impl Presenter {
         self.queue
             .flush()
             .map_err(|e| format!("the compositor connection failed: {e}"))?;
-        if let Some(guard) = self.queue.prepare_read() {
-            // Nothing to read is not an error; libwayland does not block.
-            let _ = guard.read();
-        }
+        // No read of our own: the window's thread reads the connection for
+        // every queue, ours included, and keeps a read prepared while it
+        // sleeps. A second reader then waits in libwayland until that one
+        // reads, which tied every frame to the window's own events (heavy
+        // stutter) and could hold this thread, and a seek or a stop, for as
+        // long as the window was idle.
         self.queue
             .dispatch_pending(&mut self.state)
             .map_err(|e| format!("the compositor connection failed: {e}"))?;
@@ -491,7 +500,8 @@ impl Presenter {
             }
 
             let placed = *shared.placement.lock().unwrap_or_else(|e| e.into_inner());
-            let visible = placed.filter(|placed| placed.at.elapsed() < STALE);
+            let stale = if shared.paused.load(Ordering::Relaxed) { STALE_PAUSED } else { STALE };
+            let visible = placed.filter(|placed| placed.at.elapsed() < stale);
             let was_shown = self.placed.is_some();
             self.place(visible, picture);
             let redraw = self.placed.is_some() && !was_shown;

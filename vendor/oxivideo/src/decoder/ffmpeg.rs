@@ -252,6 +252,15 @@ pub struct FfmpegDecoder {
     drain_index: usize,
     /// Consecutive demuxer errors; reset by every good packet.
     read_errors: u32,
+    /// Consecutive packets the decoder refused as damaged; reset by every
+    /// packet it takes.
+    skipped_packets: u32,
+    /// `current_packet` is to be sent again, not replaced by the next one:
+    /// the decoder was full (EAGAIN), or it was reopened in software.
+    resend: bool,
+    /// A stream whose decoder was reopened in software after the hardware
+    /// one failed: its packets are dropped until the next keyframe.
+    await_keyframe: Option<usize>,
 
     open_options: DecoderOptions,
 
@@ -264,10 +273,21 @@ pub struct FfmpegDecoder {
     /// For an HLS media playlist: where each segment starts, microseconds,
     /// as FFmpeg's HLS demuxer counts them. See `seek`.
     hls_segments: Vec<i64>,
+    /// The segment times, while they are still being fetched.
+    hls_segments_pending: Option<std::sync::mpsc::Receiver<Vec<i64>>>,
 }
+
+/// Longest the open waits for an HLS playlist's segment times, fetched
+/// alongside it. The first seek (a start position) needs them: without
+/// them it lands a segment late, and starts on YouTube stalled. The wait
+/// ends early when the decoder is interrupted.
+const SEGMENTS_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Demuxer errors tolerated in a row before `next_frame` gives up.
 const MAX_READ_ERRORS: u32 = 10;
+/// Damaged packets skipped in a row before `next_frame` gives up: a decoder
+/// that refuses everything would otherwise leave a still picture for good.
+const MAX_SKIPPED_PACKETS: u32 = 240;
 
 impl DecoderInterface for FfmpegDecoder {
     fn streams(&mut self) -> Vec<&mut Stream> {
@@ -322,19 +342,6 @@ impl DecoderInterface for FfmpegDecoder {
                 },
             };
             self.seek_abort.store(false, std::sync::atomic::Ordering::Relaxed);
-            if let Some(reader) = &self.reader {
-                let mut queue = reader.queue.lock();
-                queue.packets.clear();
-                queue.bytes = 0;
-                queue.history.clear();
-                queue.history_bytes = 0;
-                queue.end = None;
-                queue.seek_pending = false;
-                queue.last_us.clear();
-                queue.skip_through = None;
-                queue.until_us = timestamp_us;
-                reader.publish(&queue);
-            }
             // FFmpeg's HLS demuxer seeks to the segment holding the target,
             // then drops every packet before the first keyframe at or after
             // it. YouTube's segments hold one keyframe, at their start, so a
@@ -342,6 +349,11 @@ impl DecoderInterface for FfmpegDecoder {
             // its segment (seconds at 4K) and lands on the next one. Asked
             // for the segment's start, the first packet is its keyframe;
             // callers decode on from there to the exact frame.
+            if self.hls_segments.is_empty() {
+                if let Some(segments) = self.hls_segments_pending.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                    self.hls_segments = segments;
+                }
+            }
             let video = reference.is_some_and(|index| matches!(self.stream_state[index].info.stream_type, StreamType::Video));
             let segment_start = video.then(|| segment_start(&self.hls_segments, timestamp_us)).flatten();
             let by_stream = reference.and_then(|index| context.stream(index).map(|s| (index, s.time_base()))).is_some_and(|(index, time_base)| {
@@ -353,12 +365,39 @@ impl DecoderInterface for FfmpegDecoder {
                 };
                 unsafe { ffi::av_seek_frame(context.as_mut_ptr(), index as i32, position, ffi::AVSEEK_FLAG_BACKWARD) >= 0 }
             });
-            if !by_stream {
+            let seeked = if by_stream {
+                Ok(())
+            } else {
                 let position = timestamp_us.rescale((1, 1000000), rescale::TIME_BASE);
-                if let Err(e) = context.seek(position, ..position) {
-                    log::error!("Failed to seek {:?}", e);
-                    return Err(VideoProcessingError::from(e));
+                context.seek(position, ..position)
+            };
+            // The queue is emptied only once the input has moved. A seek
+            // that fails (a dropped connection, an expired URL, a live
+            // stream) leaves the input where it was, so what is buffered
+            // still follows on from the packet being decoded: keep it, and
+            // keep the decoders as they are.
+            if let Some(reader) = &self.reader {
+                let mut queue = reader.queue.lock();
+                queue.seek_pending = false;
+                if seeked.is_ok() {
+                    queue.packets.clear();
+                    queue.bytes = 0;
+                    queue.history.clear();
+                    queue.history_bytes = 0;
+                    queue.end = None;
+                    queue.last_us.clear();
+                    queue.skip_through = None;
+                    queue.until_us = timestamp_us;
                 }
+                reader.publish(&queue);
+            }
+            if let Err(e) = seeked {
+                log::error!("Failed to seek {:?}", e);
+                // The reader sleeps until told the seek is over, whatever
+                // its outcome. Left asleep, it never reads again and
+                // playback waits on Buffering for good.
+                if let Some(reader) = &self.reader { reader.changed.notify_all(); }
+                return Err(VideoProcessingError::from(e));
             }
         }
         if let Some(reader) = &self.reader { reader.changed.notify_all(); }
@@ -509,31 +548,36 @@ impl DecoderInterface for FfmpegDecoder {
                 return Ok(None);
             }
 
-            self.sync_discard();
-            match self.read_packet() {
-                Ok(..) => self.read_errors = 0,
-                Err(ffmpeg_next::Error::Eof) => {
-                    self.packets_ended = true;
-                    self.drain_index = 0;
-                    for state in &mut self.stream_state {
-                        // A decoder that already saw EOF reports an error here; that is fine.
-                        let _ = match &mut state.decoder {
-                            Some(OpenedDecoder::Video(decoder)) => decoder.send_eof(),
-                            Some(OpenedDecoder::Audio(decoder)) => decoder.send_eof(),
-                            None => Ok(()),
-                        };
-                    }
-                    continue;
-                },
-                Err(ffmpeg_next::Error::Exit) => return Err(ffmpeg_next::Error::Exit.into()),
-                Err(e) => {
-                    log::error!("FFmpeg error {e:?}");
-                    self.read_errors += 1;
-                    if self.read_errors > MAX_READ_ERRORS {
-                        return Err(e.into());
-                    }
-                    continue;
-                },
+            let resending = std::mem::take(&mut self.resend);
+            if !resending {
+                self.sync_discard();
+                match self.read_packet() {
+                    Ok(..) => self.read_errors = 0,
+                    Err(ffmpeg_next::Error::Eof) => {
+                        self.packets_ended = true;
+                        self.drain_index = 0;
+                        for state in &mut self.stream_state {
+                            // A decoder that already saw EOF reports an error here; that is fine.
+                            let _ = match &mut state.decoder {
+                                Some(OpenedDecoder::Video(decoder)) => decoder.send_eof(),
+                                Some(OpenedDecoder::Audio(decoder)) => decoder.send_eof(),
+                                None => Ok(()),
+                            };
+                        }
+                        continue;
+                    },
+                    Err(ffmpeg_next::Error::Exit) => return Err(ffmpeg_next::Error::Exit.into()),
+                    // `read_packet` was woken (see `DecoderOptions::wake`).
+                    Err(ffmpeg_next::Error::Other { errno: ffmpeg_next::util::error::EAGAIN }) => return Err(VideoProcessingError::Woken),
+                    Err(e) => {
+                        log::error!("FFmpeg error {e:?}");
+                        self.read_errors += 1;
+                        if self.read_errors > MAX_READ_ERRORS {
+                            return Err(e.into());
+                        }
+                        continue;
+                    },
+                }
             }
 
             let index = self.current_packet.stream();
@@ -542,6 +586,13 @@ impl DecoderInterface for FfmpegDecoder {
             }
             if self.stream_state[index].decoder.is_none() {
                 self.stream_state[index].decoder = self.open_decoder(index)?;
+            }
+            if self.await_keyframe == Some(index) {
+                if !self.current_packet.is_key() {
+                    self.retire_packet();
+                    continue;
+                }
+                self.await_keyframe = None;
             }
 
             let time_base = self.stream_state[index].info.time_base;
@@ -556,11 +607,46 @@ impl DecoderInterface for FfmpegDecoder {
                 Some(OpenedDecoder::Audio(decoder)) => decoder.send_packet(&self.current_packet),
                 None => continue, // not an audio or video stream
             };
+            let video = matches!(self.stream_state[index].info.stream_type, StreamType::Video);
             match sent {
-                Ok(()) => { },
+                Ok(()) => self.skipped_packets = 0,
+                // The decoder holds frames it must hand out before it takes
+                // more: take them, then send this packet again. Once only,
+                // so a decoder stuck in that state cannot loop for good.
+                Err(ffmpeg_next::Error::Other { errno: ffmpeg_next::util::error::EAGAIN }) if !resending => {
+                    self.resend = true;
+                    self.pending_stream = Some(index);
+                    continue;
+                },
                 // One damaged packet (common right after a seek or on a lossy
-                // network stream) must not end playback.
-                Err(ffmpeg_next::Error::InvalidData) => log::warn!("Skipping undecodable packet in stream {index}"),
+                // network stream) must not end playback. Endless ones must.
+                Err(ffmpeg_next::Error::InvalidData) => {
+                    log::warn!("Skipping undecodable packet in stream {index}");
+                    self.skipped_packets += 1;
+                    if self.skipped_packets > MAX_SKIPPED_PACKETS {
+                        log::error!("{} undecodable packets in a row in stream {index}", self.skipped_packets);
+                        return Err(ffmpeg_next::Error::InvalidData.into());
+                    }
+                },
+                // A hardware decoder that fails (a driver error, a lost or
+                // reset device, a profile the card cannot do, such as AV1 on
+                // cards without it) is replaced by a software one, which
+                // carries on from here: the read-ahead, the position and the
+                // sound stay as they are, instead of playback ending.
+                Err(e) if video && self.open_options.gpu_index.is_some() => {
+                    log::warn!("the hardware decoder failed ({e:?}); decoding in software from here");
+                    self.open_options.gpu_index = None;
+                    self.stream_state[index].decoder = None;
+                    if self.current_packet.is_key() {
+                        self.resend = true;
+                    } else {
+                        // Frames that refer to earlier ones cannot be decoded
+                        // by a fresh decoder: wait for the next keyframe.
+                        self.await_keyframe = Some(index);
+                        self.retire_packet();
+                    }
+                    continue;
+                },
                 Err(e) => {
                     log::error!("Decode error: {:?}", e);
                     return Err(e.into());
@@ -588,6 +674,9 @@ impl FfmpegDecoder {
         self.pending_stream = None;
         self.drain_index = 0;
         self.read_errors = 0;
+        self.skipped_packets = 0;
+        self.resend = false;
+        self.await_keyframe = None;
     }
 
     fn start_reader(&mut self) {
@@ -596,7 +685,10 @@ impl FfmpegDecoder {
         let (worker, context) = (reader.clone(), self.context.clone());
         // Detached: it ends when the decoder is dropped (see `Drop`).
         if let Err(e) = std::thread::Builder::new().name("gpu-video-read".into()).spawn(move || worker.run(context)) {
-            log::error!("Failed to start the read-ahead thread: {e}");
+            // Waiting on a queue nobody fills would hang for good: read
+            // each packet when it is wanted instead.
+            log::error!("Failed to start the read-ahead thread: {e}; reading without it");
+            self.reader = None;
         }
     }
 
@@ -697,6 +789,9 @@ impl FfmpegDecoder {
             if self.open_options.interrupt.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Err(ffmpeg_next::Error::Exit);
             }
+            if self.open_options.wake.as_ref().is_some_and(|flag| flag.swap(false, std::sync::atomic::Ordering::AcqRel)) {
+                return Err(ffmpeg_next::Error::Other { errno: ffmpeg_next::util::error::EAGAIN });
+            }
             reader.changed.wait_for(&mut queue, std::time::Duration::from_millis(50));
         }
     }
@@ -739,14 +834,21 @@ impl FfmpegDecoder {
                     .filter(|(k, _)| !OWN_OPTIONS.contains(&k.as_str()))
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
+                let interrupt = options.interrupt.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::Builder::new().name("gpu-video-playlist".into())
-                    .spawn(move || read_url(&url, &http_options).and_then(|text| hls_segment_starts(&String::from_utf8_lossy(&text))))
+                    .spawn(move || {
+                        if let Some(segments) = read_url(&url, &http_options, interrupt).and_then(|text| hls_segment_starts(&String::from_utf8_lossy(&text))) {
+                            let _ = tx.send(segments);
+                        }
+                    })
                     .ok()
+                    .map(|_| rx)
             },
             _ => None,
         };
 
-        let input_context = match input {
+        let mut input_context = match input {
             IoType::FileOrUrl(mut s) => {
                 if s.starts_with("fd:") {
                     options_avdict.set("fd", &s[3..]);
@@ -841,6 +943,22 @@ impl FfmpegDecoder {
         }
 
         let hls = input_context.format().name() == "hls";
+        if hls {
+            // Every segment and playlist reload goes through `io_open`.
+            // FFmpeg 9.1's own gives up on a segment at once while the
+            // network is down, skips it, and after a few such segments fails
+            // `av_assert0(v->input)` and aborts the whole process; a live
+            // playlist ends after two failed reloads. Retried here instead.
+            unsafe {
+                let raw = input_context.as_mut_ptr();
+                if let Some(default) = (*raw).io_open {
+                    let _ = DEFAULT_IO_OPEN.set(default);
+                    if DEFAULT_IO_OPEN.get() == Some(&default) {
+                        (*raw).io_open = Some(retrying_io_open);
+                    }
+                }
+            }
+        }
         let context = Arc::new(Mutex::new(input_context));
         let reader = options.read_ahead_bytes.filter(|bytes| *bytes > 0).map(|limit| {
             let time_bases = stream_state.iter().map(|state| ffmpeg_next::Rational::new(state.info.time_base.0, state.info.time_base.1)).collect();
@@ -859,6 +977,7 @@ impl FfmpegDecoder {
             })
         });
 
+        let hls_segments = segments_fetch.as_ref().and_then(|rx| wait_for_segments(rx, options.interrupt.as_deref())).unwrap_or_default();
         Ok(Self {
             context,
             reader,
@@ -870,11 +989,17 @@ impl FfmpegDecoder {
             pending_stream: None,
             drain_index: 0,
             read_errors: 0,
+            skipped_packets: 0,
+            resend: false,
+            await_keyframe: None,
             open_options: options,
             seek_abort,
 
             stream_state,
-            hls_segments: segments_fetch.and_then(|fetch| fetch.join().ok().flatten()).unwrap_or_default(),
+            // Usually here by now (it started with the open). If not, the
+            // first picture does not wait for it: seeks pick it up later.
+            hls_segments,
+            hls_segments_pending: segments_fetch,
         })
     }
 }
@@ -908,14 +1033,123 @@ fn hardware_capable_decoder(id: codec::Id) -> Option<ffmpeg_next::Codec> {
     }
 }
 
-fn read_url(url: &str, options: &[(String, String)]) -> Option<Vec<u8>> {
+type IoOpen = unsafe extern "C" fn(*mut ffi::AVFormatContext, *mut *mut ffi::AVIOContext, *const std::os::raw::c_char, std::os::raw::c_int, *mut *mut ffi::AVDictionary) -> std::os::raw::c_int;
+
+/// FFmpeg's own `io_open`, which `retrying_io_open` calls.
+static DEFAULT_IO_OPEN: std::sync::OnceLock<IoOpen> = std::sync::OnceLock::new();
+
+/// How long a segment or playlist is retried before its error is let
+/// through.
+const IO_RETRY_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether an error opening a segment or a playlist may pass with time: a
+/// network that is down, a server error. A refused request (an expired or
+/// wrong URL) will not, apart from "too many requests".
+fn retryable_open_error(code: std::os::raw::c_int) -> bool {
+    !matches!(
+        code,
+        ffi::AVERROR_EXIT
+            | ffi::AVERROR_EOF
+            | ffi::AVERROR_HTTP_BAD_REQUEST
+            | ffi::AVERROR_HTTP_UNAUTHORIZED
+            | ffi::AVERROR_HTTP_FORBIDDEN
+            | ffi::AVERROR_HTTP_NOT_FOUND
+            | ffi::AVERROR_HTTP_OTHER_4XX
+    )
+}
+
+/// `io_open` for HLS inputs: FFmpeg's own, retried with a growing pause
+/// while the error may pass, until it works, the input's interrupt callback
+/// fires (the decoder closing, a seek) or [`IO_RETRY_FOR`] runs out. The
+/// options FFmpeg passes are used as they are: a first attempt that works
+/// behaves exactly as before.
+unsafe extern "C" fn retrying_io_open(
+    s: *mut ffi::AVFormatContext,
+    pb: *mut *mut ffi::AVIOContext,
+    url: *const std::os::raw::c_char,
+    flags: std::os::raw::c_int,
+    options: *mut *mut ffi::AVDictionary,
+) -> std::os::raw::c_int {
+    // SAFETY: called by FFmpeg with its own valid arguments; `options` may
+    // be null, `*options` may be null. Each attempt gets a copy, so that
+    // what one attempt consumed is there for the next.
+    unsafe {
+        let Some(open) = DEFAULT_IO_OPEN.get().copied() else { return ffi::AVERROR_EXIT };
+        let interrupted = || {
+            let callback = (*s).interrupt_callback;
+            callback.callback.is_some_and(|f| f(callback.opaque) != 0)
+        };
+        let deadline = std::time::Instant::now() + IO_RETRY_FOR;
+        let mut pause = std::time::Duration::from_millis(250);
+        loop {
+            let mut attempt: *mut ffi::AVDictionary = std::ptr::null_mut();
+            if !options.is_null() {
+                ffi::av_dict_copy(&mut attempt, *options, 0);
+            }
+            let result = open(s, pb, url, flags, &mut attempt);
+            if result >= 0 || !retryable_open_error(result) || interrupted() || std::time::Instant::now() + pause >= deadline {
+                // Hand back what this attempt left unused, as FFmpeg's own does.
+                if options.is_null() {
+                    ffi::av_dict_free(&mut attempt);
+                } else {
+                    ffi::av_dict_free(options);
+                    *options = attempt;
+                }
+                return result;
+            }
+            ffi::av_dict_free(&mut attempt);
+            log::warn!("opening {} failed ({}); trying again in {:.2?}", std::ffi::CStr::from_ptr(url).to_string_lossy(), ffmpeg_next::Error::from(result), pause);
+            let until = std::time::Instant::now() + pause;
+            while std::time::Instant::now() < until {
+                if interrupted() {
+                    return ffi::AVERROR_EXIT;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            pause = (pause * 2).min(std::time::Duration::from_secs(2));
+        }
+    }
+}
+
+/// The segment times from the side fetch, waiting for them up to
+/// [`SEGMENTS_WAIT`] unless `interrupt` is set first.
+fn wait_for_segments(rx: &std::sync::mpsc::Receiver<Vec<i64>>, interrupt: Option<&std::sync::atomic::AtomicBool>) -> Option<Vec<i64>> {
+    let deadline = std::time::Instant::now() + SEGMENTS_WAIT;
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(segments) => return Some(segments),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if std::time::Instant::now() >= deadline || interrupt.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+            return None;
+        }
+    }
+}
+
+/// Interrupt callback for `read_url`: `opaque` is the `AtomicBool` the
+/// decoder's caller sets to abort blocking I/O.
+unsafe extern "C" fn flag_interrupt(opaque: *mut std::os::raw::c_void) -> std::os::raw::c_int {
+    // SAFETY: `read_url` keeps the flag alive while FFmpeg may call this.
+    unsafe { (*(opaque as *const std::sync::atomic::AtomicBool)).load(std::sync::atomic::Ordering::Relaxed) as std::os::raw::c_int }
+}
+
+/// Reads all of `url`. `interrupt`, when set, abandons the transfer: without
+/// it a slow or stalled server held opening the input (which waits for
+/// this) for up to the read timeout, and a closed player's thread with it.
+fn read_url(url: &str, options: &[(String, String)], interrupt: Option<Arc<std::sync::atomic::AtomicBool>>) -> Option<Vec<u8>> {
     let mut dictionary = Dictionary::new();
     for (k, v) in options { dictionary.set(k, v); }
     let url = std::ffi::CString::new(url).ok()?;
     unsafe {
         let mut io: *mut ffi::AVIOContext = std::ptr::null_mut();
         let mut dictionary = dictionary.disown();
-        let opened = ffi::avio_open2(&mut io, url.as_ptr(), ffi::AVIO_FLAG_READ, std::ptr::null(), &mut dictionary);
+        let callback = interrupt.as_ref().map(|flag| ffi::AVIOInterruptCB {
+            callback: Some(flag_interrupt),
+            opaque: Arc::as_ptr(flag) as *mut std::os::raw::c_void,
+        });
+        let callback_ptr = callback.as_ref().map_or(std::ptr::null(), |cb| cb as *const ffi::AVIOInterruptCB);
+        let opened = ffi::avio_open2(&mut io, url.as_ptr(), ffi::AVIO_FLAG_READ, callback_ptr, &mut dictionary);
         ffi::av_dict_free(&mut dictionary);
         if opened < 0 { return None; }
         let mut out = Vec::new();

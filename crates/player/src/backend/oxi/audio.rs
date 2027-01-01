@@ -43,6 +43,7 @@ impl Device {
     }
 
     pub fn start(self, shared: Arc<Shared>) -> Result<Output, String> {
+        let lost = shared.clone();
         let stream = self
             .device
             .build_output_stream(
@@ -55,7 +56,18 @@ impl Device {
                         .unwrap_or(Duration::ZERO);
                     shared.fill_audio(out, delay);
                 },
-                |error| log::warn!("audio output: {error}"),
+                move |error| match error {
+                    cpal::StreamError::BufferUnderrun => log::debug!("audio output: {error}"),
+                    // WASAPI stops the stream after any other error, and a
+                    // device that is gone (headphones unplugged, Bluetooth
+                    // switched off) does so on every host. The clock then
+                    // has nothing to follow: play on without sound until
+                    // the backend opens a device again.
+                    error => {
+                        log::warn!("audio output stopped: {error}");
+                        lost.lose_audio();
+                    }
+                },
                 None,
             )
             .map_err(|e| format!("could not open audio output: {e}"))?;

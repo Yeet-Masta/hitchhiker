@@ -214,6 +214,11 @@ pub enum VideoProcessingError {
     #[error("Unsupported IO")]
     UnsupportedIO,
 
+    /// `next_frame` stopped waiting for data because `DecoderOptions::wake`
+    /// was set. Nothing failed: call it again.
+    #[error("Woken while waiting for data")]
+    Woken,
+
     #[cfg(feature = "ffmpeg")]
     #[error("ffmpeg error: {0}")]
     FfmpegError(#[from] ffmpeg_next::Error),

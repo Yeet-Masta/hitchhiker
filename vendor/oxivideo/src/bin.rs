@@ -29,6 +29,7 @@ fn main() -> Result<(), VideoProcessingError> {
             interrupt: None,
         read_ahead_bytes: std::env::var("GPU_VIDEO_READ_AHEAD").ok().and_then(|x| x.parse().ok()),
             buffered_until_us: None,
+            wake: None,
         },
     )?;
 

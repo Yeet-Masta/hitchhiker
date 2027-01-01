@@ -44,8 +44,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Frames a pool can hold: what is queued ahead of the clock, the frame on
-/// screen, and the slots resting in [`COOLING`].
+/// screen, and the slots resting in [`COOLING`]. Small frames get the most.
 const SLOTS: usize = 24;
+/// The fewest a pool gets, whatever the frame size: [`COOLING`] plus room
+/// for a few frames ahead of the clock.
+const MIN_SLOTS: usize = COOLING + 8;
+/// Video memory a pool aims to stay within. 24 frames of 2160p 10-bit came
+/// to about 600 MB, and the Windows layer keeps a second pool of the same
+/// size; while one video gives way to the next, two sessions' pools can be
+/// alive at once. On a card with 2 to 4 GB that ran out, and wgpu panics
+/// when its own allocations then fail.
+const POOL_BUDGET: u64 = 256 << 20;
+
+/// How many slots a pool of `width` x `height` frames gets.
+pub(super) fn slot_count(width: u32, height: u32, wide: bool) -> usize {
+    // Luma plus half-size chroma, one or two bytes a sample.
+    let frame = width as u64 * height as u64 * 3 / 2 * if wide { 2 } else { 1 };
+    let fit = POOL_BUDGET / frame.max(1);
+    (fit as usize).clamp(MIN_SLOTS, SLOTS)
+}
 /// Slots most recently released that are not handed out again yet. A frame
 /// is let go as soon as the next one is drawn, but the GPU can still be
 /// sampling its texture several presents later; writing the next picture
@@ -154,13 +171,13 @@ impl Pool {
             interop: Interop::Layer,
             wide,
             memory: Memory::Layer,
-            free: Mutex::new((0..SLOTS).collect()),
+            free: Mutex::new((0..slot_count(width, height, wide)).collect()),
         })
     }
 
     #[cfg(any(windows, target_os = "linux"))]
     pub fn slots(&self) -> usize {
-        SLOTS
+        slot_count(self.width, self.height, self.wide)
     }
 
     /// A slot to decode into, or `None` while all are in use or cooling.
@@ -295,9 +312,9 @@ impl Textures {
             let export = ash::khr::external_memory_win32::Device::new(instance, &raw);
             let memory_types = instance.get_physical_device_memory_properties(physical);
 
-            let mut slots = Vec::with_capacity(SLOTS);
-            let mut planes = Vec::with_capacity(SLOTS);
-            for _ in 0..SLOTS {
+            let mut slots = Vec::with_capacity(slot_count(width, height, wide));
+            let mut planes = Vec::with_capacity(slot_count(width, height, wide));
+            for _ in 0..slot_count(width, height, wide) {
                 let mut textures = Vec::with_capacity(2);
                 let mut exported = Vec::with_capacity(2);
                 for (plane_width, plane_height, channels, vk_format, format) in sizes {
@@ -500,7 +517,7 @@ impl Textures {
                     interop: Interop::Cuda,
                     wide,
                     memory: Memory::Cuda(planes),
-                    free: Mutex::new((0..SLOTS).collect()),
+                    free: Mutex::new((0..slot_count(width, height, wide)).collect()),
                 }),
                 slots,
             })
@@ -1054,7 +1071,7 @@ mod dmabuf {
     use ash::vk;
     use iced::wgpu;
 
-    use super::{plane_formats, Dmabuf, Interop, Memory, Pool, Textures, NEXT_POOL_ID, SLOTS};
+    use super::{plane_formats, Dmabuf, Interop, Memory, Pool, Textures, NEXT_POOL_ID, slot_count};
 
     /// A slot's allocation, freed once both of its images are gone.
     struct Allocation {
@@ -1135,9 +1152,9 @@ mod dmabuf {
                 }
             }
 
-            let mut slots = Vec::with_capacity(SLOTS);
-            let mut buffers = Vec::with_capacity(SLOTS);
-            for _ in 0..SLOTS {
+            let mut slots = Vec::with_capacity(slot_count(width, height, wide));
+            let mut buffers = Vec::with_capacity(slot_count(width, height, wide));
+            for _ in 0..slot_count(width, height, wide) {
                 let mut images = Vec::with_capacity(2);
                 let destroy = |images: &[vk::Image]| {
                     for image in images {
@@ -1304,7 +1321,7 @@ mod dmabuf {
                     interop: Interop::Vaapi,
                     wide,
                     memory: Memory::Dmabuf(buffers),
-                    free: Mutex::new((0..SLOTS).collect()),
+                    free: Mutex::new((0..slot_count(width, height, wide)).collect()),
                 }),
                 slots,
             })
@@ -1900,7 +1917,7 @@ mod d3d11 {
         DXGI_SHARED_RESOURCE_WRITE,
     };
 
-    use super::{plane_formats, Interop, Memory, Pool, ShareHandle, Textures, NEXT_POOL_ID, SLOTS};
+    use super::{plane_formats, Interop, Memory, Pool, ShareHandle, Textures, NEXT_POOL_ID, slot_count};
 
     /// The start of FFmpeg's `AVD3D11VADeviceContext` (hwcontext_d3d11va.h).
     #[repr(C)]
@@ -2065,9 +2082,9 @@ mod d3d11 {
                     vk::ImageAspectFlags::PLANE_1,
                 ),
             ];
-            let mut slots = Vec::with_capacity(SLOTS);
-            let mut handles = Vec::with_capacity(SLOTS);
-            for _ in 0..SLOTS {
+            let mut slots = Vec::with_capacity(slot_count(width, height, wide));
+            let mut handles = Vec::with_capacity(slot_count(width, height, wide));
+            for _ in 0..slot_count(width, height, wide) {
                 let description = D3D11_TEXTURE2D_DESC {
                     Width: texture_width,
                     Height: texture_height,
@@ -2230,7 +2247,7 @@ mod d3d11 {
                     interop: Interop::D3d11,
                     wide,
                     memory: Memory::D3d11(handles),
-                    free: Mutex::new((0..SLOTS).collect()),
+                    free: Mutex::new((0..slot_count(width, height, wide)).collect()),
                 }),
                 slots,
             })
@@ -2377,5 +2394,20 @@ mod d3d11 {
                 std::thread::sleep(std::time::Duration::from_micros(200));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{slot_count, MIN_SLOTS, SLOTS};
+
+    #[test]
+    fn pools_shrink_for_large_frames_but_keep_enough_slots() {
+        assert_eq!(slot_count(1920, 1080, false), SLOTS);
+        assert_eq!(slot_count(2560, 1440, true), SLOTS);
+        assert_eq!(slot_count(3840, 2160, false), 21);
+        assert_eq!(slot_count(3840, 2160, true), MIN_SLOTS);
+        assert_eq!(slot_count(7680, 4320, true), MIN_SLOTS);
+        assert_eq!(slot_count(0, 0, false), SLOTS);
     }
 }

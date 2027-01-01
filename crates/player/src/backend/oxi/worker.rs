@@ -2,7 +2,7 @@
 //! decoder and pushing converted frames into [`Shared`].
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use gpu_video::{
     AudioConverter, AudioFrameInterface, ColorRange, ColorSpace, Decoder, DecoderOptions, Frame,
-    PixelFormat, StreamType, VideoConverter, VideoFrameInterface,
+    PixelFormat, StreamType, VideoConverter, VideoFrameInterface, VideoProcessingError,
 };
 
 #[cfg(windows)]
@@ -40,6 +40,9 @@ pub(super) struct Input {
     pub audio: bool,
     /// For inputs offering several resolutions: the tallest one to accept.
     pub max_height: Option<u32>,
+    /// Set by the backend after sending a command, so that a worker waiting
+    /// on the network for data takes it at once (see `DecoderOptions::wake`).
+    pub wake: Arc<AtomicBool>,
 }
 
 pub(super) enum Command {
@@ -71,6 +74,11 @@ pub(super) fn spawn(
         let status = status.clone();
         move || {
             let mut hardware = input.video && hardware_decoding_wanted();
+            // The last seek taken off `commands`. A retry in software opens
+            // the input afresh, at its start: without this, a video resumed
+            // part-way played its picture from 0:00 while the sound was at
+            // the resume point.
+            let mut last_seek = None;
             loop {
                 let mut delivered = false;
                 let result = Worker::run(
@@ -81,6 +89,7 @@ pub(super) fn spawn(
                     &status,
                     hardware,
                     &mut delivered,
+                    &mut last_seek,
                 );
                 let Err(error) = result else { return };
                 // An interrupted worker was told to stop; that is not a failure.
@@ -200,6 +209,13 @@ struct Worker<'a> {
     next_audio_pts: i64,
 }
 
+impl Worker<'_> {
+    /// Notes what this worker is doing (see `Shared::phases`).
+    fn phase(&self, phase: u8) {
+        self.shared.phases[usize::from(!self.video)].store(phase, Ordering::Relaxed);
+    }
+}
+
 enum Flow {
     Continue,
     Stop,
@@ -207,7 +223,10 @@ enum Flow {
 
 impl<'a> Worker<'a> {
     /// Decodes `input` until told to stop. `delivered` is set once a video
-    /// frame has been queued.
+    /// frame has been queued. `last_seek` is the latest seek taken off
+    /// `commands` (position and serial): a run that starts with one set
+    /// begins there.
+    #[allow(clippy::too_many_arguments)]
     fn run(
         input: &Input,
         owner: &'a Arc<Shared>,
@@ -216,6 +235,7 @@ impl<'a> Worker<'a> {
         status: &Sender<Status>,
         hardware: bool,
         delivered: &mut bool,
+        last_seek: &mut Option<(i64, u64)>,
     ) -> Result<(), String> {
         let mut options = HashMap::from([("threads".to_owned(), "0".to_owned())]);
         if input.url.starts_with("http://") || input.url.starts_with("https://") {
@@ -280,6 +300,7 @@ impl<'a> Worker<'a> {
                 gpu_index: hardware.then_some(0),
                 custom_options: options,
                 interrupt: Some(shared.interrupt.clone()),
+                wake: Some(input.wake.clone()),
                 // Network waits happen in a reader thread, with this much
                 // compressed data between it and the decoder.
                 read_ahead_bytes: Some(if input.video {
@@ -360,7 +381,10 @@ impl<'a> Worker<'a> {
         let mut worker = Worker {
             shared,
             commands,
-            pending: None,
+            pending: last_seek.map(|(position_us, serial)| Command::Seek {
+                position_us,
+                serial,
+            }),
             serial: shared.serial(),
             skip_until_us: i64::MIN,
             video,
@@ -422,6 +446,7 @@ impl<'a> Worker<'a> {
                 // The new serial is adopted either way: the backend already
                 // dropped everything queued under the old one.
                 worker.serial = serial;
+                *last_seek = Some((position_us, serial));
                 log::debug!(
                     "seek to {:.1} s ({} in memory up to {:.1} s)",
                     position_us as f64 / 1e6,
@@ -434,6 +459,7 @@ impl<'a> Worker<'a> {
                     .load(Ordering::Relaxed) as f64
                         / 1e6
                 );
+                worker.phase(super::shared::PHASE_SEEKING);
                 match decoder.seek(position_us) {
                     Ok(_) => {
                         audio_converter.reset();
@@ -453,9 +479,13 @@ impl<'a> Worker<'a> {
                 continue;
             }
 
+            worker.phase(super::shared::PHASE_READING);
             let frame = match decoder.next_frame() {
                 Ok(frame) => frame,
                 Err(_) if shared.interrupted() => return Ok(()),
+                // A command came while the input waited on the network: a
+                // seek within what is in memory is then shown at once.
+                Err(VideoProcessingError::Woken) => continue,
                 Err(e) => return Err(format!("decoding failed: {e}")),
             };
             let flow = match frame {
@@ -494,6 +524,14 @@ impl<'a> Worker<'a> {
                                 worker.queue_on_gpu(pts, &mut frame, &mut importer, wide)
                             })
                         } else {
+                            // A frame the layer cannot take (decoding moved
+                            // to the CPU after a hardware failure): close the
+                            // layer, so that the window draws the picture
+                            // again instead of leaving a hole over it.
+                            #[cfg(any(windows, target_os = "linux"))]
+                            {
+                                layer_feed = None;
+                            }
                             None
                         };
                         if let Some(flow) = direct {
@@ -549,6 +587,7 @@ impl<'a> Worker<'a> {
                 Some(Frame::Other) => Flow::Continue,
                 None => {
                     at_end = true;
+                    worker.phase(super::shared::PHASE_AT_END);
                     worker.publish_end();
                     Flow::Continue
                 }
@@ -638,6 +677,7 @@ impl<'a> Worker<'a> {
             gpu: None,
             matrix,
         };
+        self.phase(super::shared::PHASE_QUEUE_FULL);
         let (shared, commands, pending) = (self.shared, self.commands, &mut self.pending);
         let push = shared.push_video(frame, || Self::should_abort(shared, commands, pending));
         self.after_push(push)
@@ -706,6 +746,7 @@ impl<'a> Worker<'a> {
         let layer = feeder.as_mut()?;
         let pool = layer.pool.clone();
         let slot = loop {
+            self.phase(super::shared::PHASE_WAITING_FOR_SLOT);
             if let Some(slot) = pool.acquire() {
                 break slot;
             }
@@ -736,6 +777,7 @@ impl<'a> Worker<'a> {
             gpu: Some(slot),
             matrix: color_matrix(frame.color_space(), frame.color_range(), height),
         };
+        self.phase(super::shared::PHASE_QUEUE_FULL);
         let (shared, commands, pending) = (self.shared, self.commands, &mut self.pending);
         let push = shared.push_video(frame, || Self::should_abort(shared, commands, pending));
         Some(self.after_push(push))
@@ -826,6 +868,7 @@ impl<'a> Worker<'a> {
         // Every slot in use means the renderer is behind: wait, as a push
         // into a full queue would.
         let slot = loop {
+            self.phase(super::shared::PHASE_WAITING_FOR_SLOT);
             if let Some(slot) = pool.acquire() {
                 break slot;
             }
@@ -851,6 +894,7 @@ impl<'a> Worker<'a> {
             gpu: Some(slot),
             matrix: color_matrix(frame.color_space(), frame.color_range(), height),
         };
+        self.phase(super::shared::PHASE_QUEUE_FULL);
         let (shared, commands, pending) = (self.shared, self.commands, &mut self.pending);
         let push = shared.push_video(frame, || Self::should_abort(shared, commands, pending));
         Some(self.after_push(push))
@@ -863,6 +907,7 @@ impl<'a> Worker<'a> {
             samples,
             consumed: 0,
         };
+        self.phase(super::shared::PHASE_QUEUE_FULL);
         let (shared, commands, pending) = (self.shared, self.commands, &mut self.pending);
         let push = shared.push_audio(chunk, || Self::should_abort(shared, commands, pending));
         self.after_push(push)
